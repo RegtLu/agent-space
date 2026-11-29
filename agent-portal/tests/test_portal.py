@@ -297,6 +297,9 @@ class PortalTest(unittest.TestCase):
   g2=self.req('/api/graph',user=o)[1];theirs=g2['members'][0];self.assertEqual(len(theirs['nodes']),4)  # includes their unconnected draft
   mine_seen=[x for x in g2['members'] if x['name']=='gr-me显示名'][0]['nodes'];self.assertEqual(mine_seen,[{'kind':'agent','status':'ready','redacted':True}])
   self.assertEqual(self.req('/api/graph')[0],401)
+  code_ng,ng,_=self.req('/api/node/graph','GET',node=nm);self.assertEqual(code_ng,200);self.assertEqual([x['name'] for x in ng['members'][0]['nodes']],['我的图谱智能体'])
+  code_ng_post,_,_=self.req('/api/node/graph','POST',{},node=nm);self.assertEqual(code_ng_post,200)
+  self.assertEqual(self.req('/api/node/graph','GET',node='invalid-node-token')[0],401)
   # a disabled member disappears from the graph
   with m.db() as c:c.execute('UPDATE users SET enabled=0 WHERE id=?',(o['id'],))
   self.assertNotIn('gr-other显示名',json.dumps(self.req('/api/graph',user=u)[1],ensure_ascii=False))

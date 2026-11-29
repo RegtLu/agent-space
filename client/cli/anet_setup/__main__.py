@@ -62,27 +62,40 @@ def parser():
     receiver.add_argument('--workspace', type=Path, help='任务工作目录')
     receiver.add_argument('--username', help='开启时用于核验账户归属')
     receiver.add_argument('--password-stdin', action='store_true', help='从标准输入读取门户密码')
+    profiles = sub.add_parser('profiles', help='查看或管理本机多智能体端点与角色画像')
+    profiles.add_argument('operation', choices=('list', 'save', 'remove', 'toggle'), default='list', nargs='?')
+    profiles.add_argument('--id', dest='profile_id', help='角色标识（如 frontend-ui）')
+    profiles.add_argument('--name', help='角色显示名称（如 前端交互专员）')
+    profiles.add_argument('--harness', choices=('codex', 'claude_code', 'deepseek_harness'), default='codex', help='绑定的智能体软件')
+    profiles.add_argument('--model', default='', help='默认模型名称')
+    profiles.add_argument('--effort', choices=('low', 'medium', 'high', 'xhigh'), default='', help='默认推理强度')
+    profiles.add_argument('--workspace', type=Path, help='专属工作目录')
+    profiles.add_argument('--prompt', default='', help='角色职责与行为边界说明')
+    profiles.add_argument('--enabled', action=argparse.BooleanOptionalAction, default=True, help='是否启用该角色端点')
     sub.add_parser('install-node', help='安装签名验证后的 ANet 节点；复用已有程序')
     rpc = sub.add_parser('rpc', help=argparse.SUPPRESS)
     rpc.add_argument('--runtime', type=Path, default=argparse.SUPPRESS)
+    rpc.add_argument('--loop', action='store_true', default=False, help=argparse.SUPPRESS)
     for child in sub.choices.values():
         child.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='输出机器可读结果')
         child.add_argument('--no-color', action='store_true', default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     return p
 
 
-def context(args):
+def context(args, resolve=True):
     if args.runtime:
         value = json.loads(args.runtime.read_text(encoding='utf-8-sig'))
         if value.get('schema') != 'anet-desktop-runtime/1':
             raise ValueError('运行配置格式不正确。')
         return value
     root = args.data_dir.expanduser().absolute()
-    from .binary import resolved_context
     value = {'schema': 'anet-desktop-runtime/1', 'anet_root': str(root), 'node_root': str(root / 'taskd'),
             'anet_binary': str(args.anet_binary) if args.anet_binary else '', 'python_exe': sys.executable,
             'harness_root': str(Path(__file__).resolve().parent.parent),
             'persistent_root': str(root / 'client'), 'harness_config_path': str(root / 'client/harness-config.json')}
+    if not resolve:
+        return value
+    from .binary import resolved_context
     return resolved_context(value)[0]
 
 
@@ -150,8 +163,45 @@ def display(value, as_json=False):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        ctx = context(args)
+        ctx = context(args, resolve=args.command not in ('profiles',))
         if args.command == 'rpc':
+            if getattr(args, 'loop', False):
+                in_buf = getattr(sys.stdin, 'buffer', None)
+                out_buf = getattr(sys.stdout, 'buffer', None)
+                while True:
+                    raw_line = in_buf.readline(262145) if in_buf is not None else sys.stdin.readline(262145)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > 262144:
+                        res = {'ok': False, 'state': 'error', 'message': '配置请求过大。'}
+                    else:
+                        try:
+                            if isinstance(raw_line, bytes):
+                                try:
+                                    line = raw_line.decode('utf-8-sig').strip()
+                                except UnicodeDecodeError:
+                                    line = raw_line.decode('gb18030', errors='strict').strip()
+                            else:
+                                line = raw_line.strip()
+                            if not line:
+                                continue
+                            req = json.loads(line.lstrip('\ufeff'))
+                            if not isinstance(req, dict):
+                                raise ValueError('配置请求格式不正确。')
+                            res = execute(req, ctx)
+                        except Exception as err:
+                            msg = (str(err) if isinstance(err, ValueError) and not isinstance(err, UnicodeError)
+                                   else '请求编码或格式无效，请重试。' if isinstance(err, UnicodeError)
+                                   else '操作未完成，请重试。')
+                            res = {'ok': False, 'state': 'error', 'message': msg}
+                    payload = json.dumps(res, ensure_ascii=False) + '\n'
+                    if out_buf is not None:
+                        out_buf.write(payload.encode('utf-8'))
+                        out_buf.flush()
+                    else:
+                        sys.stdout.write(payload)
+                        sys.stdout.flush()
+                return 0
             raw = sys.stdin.buffer.read(65537)
             if len(raw) > 65536:
                 raise ValueError('配置请求过大。')
@@ -201,6 +251,25 @@ def main(argv=None):
         elif args.command == 'status':
             result = {'account': execute({'action': 'account.status'}, ctx), 'configuration': execute({'action': 'config.status'}, ctx)}
             display(result, args.json)
+        elif args.command == 'profiles':
+            req = {'action': 'config.profiles', 'operation': args.operation}
+            if args.profile_id:
+                req['id'] = args.profile_id
+            if args.name:
+                req['name'] = args.name
+            if args.operation == 'save':
+                req.update({
+                    'harness': args.harness,
+                    'model': args.model,
+                    'reasoning_effort': args.effort,
+                    'workspace': str(args.workspace.expanduser().absolute()) if args.workspace else '',
+                    'role_prompt': args.prompt,
+                    'enabled': bool(args.enabled),
+                })
+            elif args.operation == 'toggle':
+                req['enabled'] = bool(args.enabled)
+            result = execute(req, ctx)
+            display(result, args.json)
         elif args.command == 'receiver':
             request = {'action': 'config.receiver', 'operation': 'status' if args.operation == 'status' else 'prepare'}
             if args.operation != 'status':
@@ -244,7 +313,8 @@ def main(argv=None):
         return 130
     except Exception as error:
         # Backend error messages must be safe public codes; never echo requests.
-        message = str(error) if isinstance(error, ValueError) else '操作未完成，请运行 anet-config doctor 检查。'
+        message = (str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError)
+                   else '操作未完成，请运行 anet-config doctor 检查。')
         if args.json or args.command == 'rpc':
             print(json.dumps({'ok': False, 'state': 'error', 'message': message}, ensure_ascii=False))
         else:

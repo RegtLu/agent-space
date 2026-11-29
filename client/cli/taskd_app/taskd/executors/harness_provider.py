@@ -92,7 +92,7 @@ def build_workbuddy_local(config, *, token_supplier=None):
 class TaskdHarnessExecutor(Executor):
     """Dedicated source per workspace; SDK native evidence, planned taskd loop."""
     name = 'harness_sdk'
-    caps = {'resume':False,'assign_session':False,'schema':False,'images':False}
+    caps = {'resume':True,'assign_session':False,'schema':False,'images':False}
     durable_step_required = True
     durable_quick_supported = True
     owner_input_supported = True
@@ -113,7 +113,7 @@ class TaskdHarnessExecutor(Executor):
         start = time.monotonic()
         if operation_id is None:
             return ExecResult(False,error='durable_taskd_step_identity_required')
-        if mode != 'task' or session is not None or images:
+        if mode != 'task' or images:
             return ExecResult(False,error='unsupported_sdk_provider_capability')
         if schema is not None:
             prompt += '\n\nReturn only JSON matching this schema:\n' + json.dumps(schema,ensure_ascii=False)
@@ -123,7 +123,7 @@ class TaskdHarnessExecutor(Executor):
         except Exception as error:
             return ExecResult(False,error='harness_sdk_'+type(error).__name__,duration=time.monotonic()-start)
         ok = evidence.get('state') == 'completed' and evidence.get('native_terminal_verified') is True
-        result = ExecResult(ok,text=evidence.get('reply') or '',session_id=None,
+        result = ExecResult(ok,text=evidence.get('reply') or '',session_id=evidence.get('native_session_id'),
                             error=None if ok else 'harness_sdk_'+evidence.get('state','unverified'),
                             duration=time.monotonic()-start,timed_out=evidence.get('timed_out',False),
                             canceled=evidence.get('canceled',False))

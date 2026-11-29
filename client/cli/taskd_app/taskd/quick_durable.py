@@ -156,12 +156,17 @@ class DurableQuick:
             if resource not in ('background', 'desktop'):
                 return
             work_dir = Path(state.get('work_dir') or q.work_dir)
-            prompt, sample = q._prompt(full['messages'], tid)
+            prompt, sample, session_info = q._prompt(full['messages'], tid, peer=state.get('peer'))
+            if session_info.get('work_dir'):
+                work_dir = Path(session_info['work_dir'])
             if any(m.get('files') for m in new) and not (q.inputs_root / q._path(tid).stem).is_dir():
                 prompt += '\n\nFiles from the other side are in ' + str(q.inputs_root / q._path(tid).stem)
+            run_prompt = prompt if session_info.get('session_reused') else (prompt + '\n\n' + resource_rules(resource))
             op = {'schema': 'taskd-durable-quick/1', 'operation_id': str(uuid.uuid4()),
                   'message_ids': [m['id'] for m in new], 'input_sha256': fingerprint(self._inputs(new)),
-                  'prompt': prompt + '\n\n' + resource_rules(resource), 'sample': sample,
+                  'prompt': run_prompt, 'sample': sample,
+                  'conversation_id': session_info.get('conversation_id'),
+                  'session_reused': bool(session_info.get('session_reused')),
                   'work_dir': str(work_dir), 'resource': resource, 'binding': self._binding(work_dir),
                   'state': 'reserved', 'created_at': utcnow(), 'native_resolved': False}
             state['operation'] = op
@@ -191,13 +196,15 @@ class DurableQuick:
         # On cancellation we still observe an already dispatched call. A set
         # cancellation event must not prevent acquiring its original lease.
         lease_cancel = cancel if op['state'] == 'reserved' else None
+        wait_started = time.monotonic()
         with q.resources.lease('quick-' + tid, op['resource'], work_dir,
                                cancel=lease_cancel, stopping=q.stopping) as acquired:
             if not acquired:
                 return
             if q.stopping.is_set():
                 return
-            current = q.transport.get(tid)
+            waited = time.monotonic() - wait_started
+            current = full if waited < 0.25 else q.transport.get(tid)
             if (current.get('id') != tid or current.get('peer') != state.get('peer')
                     or not q.accepts_peer(state.get('peer'))):
                 self._hold(state, 'peer_unavailable')
@@ -219,15 +226,18 @@ class DurableQuick:
                     self._save(state)
                     self._deliver(state, full)
                     return
+                pulled_files = False
                 if any(m.get('files') for m in original):
                     try:
                         q.transport.pull(tid, q.inputs_root / q._path(tid).stem)
+                        pulled_files = True
                     except Exception:
                         self._hold(state, 'input_files_unavailable')
                         return
                 # File retrieval and slot waits may outlive the original ACL
-                # check. Inspect again at the last pre-dispatch boundary.
-                current = q.transport.get(tid)
+                # check. Re-fetch when external work elapsed before dispatch.
+                if pulled_files:
+                    current = q.transport.get(tid)
                 if (current.get('id') != tid or current.get('peer') != state.get('peer')
                         or not q.accepts_peer(state.get('peer'))):
                     self._hold(state, 'peer_unavailable')
@@ -251,13 +261,20 @@ class DurableQuick:
             else:
                 invoke = lambda: q.executor.observe(op['operation_id'], work_dir=work_dir,
                     timeout=min(q.timeout, 10), cancel=cancel)
+            from .quick import ProgressBroadcaster
+            broadcaster = ProgressBroadcaster(q._reply, tid, session_reused=bool(op.get('session_reused')))
+            with q.lock:
+                q.broadcasters[tid] = broadcaster
             try:
-                with execution(q.activity, 'quick-' + tid, q.timeout):
+                with execution(q.activity, 'quick-' + tid, q.timeout, on_step=broadcaster.record):
                     result = invoke()
             except Exception:
                 op['state'] = 'effect_unverified'
                 self._hold(state, 'provider_observation_unavailable')
                 return
+            finally:
+                with q.lock:
+                    q.broadcasters.pop(tid, None)
             evidence = getattr(result, 'harness_evidence', None) or {}
             # Require the exact journal and native terminal evidence. r.ok alone
             # is insufficient (e.g. WorkBuddy's merely correlated local reply).
@@ -275,6 +292,10 @@ class DurableQuick:
             op.update(state='result_checkpointed', native_resolved=True, result=record_result(result))
             text = (result.text or '').strip()
             success = verified and result.ok and bool(text) and evidence.get('state') == 'completed'
+            if success:
+                session_ref = q._remember_session(state.get('peer'), op.get('conversation_id'), getattr(result, 'session_id', None) or evidence.get('native_session_id'), work_dir)
+                if session_ref or broadcaster.steps:
+                    broadcaster.flush(force=True, **({'session_ref': session_ref} if session_ref else {}), elapsed_s=round(getattr(result, 'duration', 0.0) or 0.0, 2))
             reply_text = text if success else 'This invocation ended without a verified final answer.'
             op['reply'] = {'state': 'completed' if success else 'failed', 'text': reply_text}
             self._save(state)

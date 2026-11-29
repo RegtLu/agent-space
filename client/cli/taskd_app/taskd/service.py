@@ -222,7 +222,7 @@ class Guard:
 
 class Daemon:
     def __init__(self, *, root, config, transport, engine=None, relay=None, guard=None, capabilities=None,
-                 selftest=None, log=None, poll_seconds=5, updater=None, lock_wait=0,
+                 selftest=None, log=None, poll_seconds=1.0, updater=None, lock_wait=0,
                  artifacts=None, artifact_error=None,requester_artifacts=None,requester_artifact_error=None,
                  inline_receipts=None,inline_error=None,owned_sources=None,harness_sources=None):
         self.root, self.config, self.transport = Path(root), config, transport
@@ -401,9 +401,16 @@ class Daemon:
                 raise RuntimeError('taskd is already running for this data directory')
             time.sleep(1)
         self.log.info('taskd %s started (accept tasks: %s, requester: %s)', VERSION, bool(self.engine), bool(self.relay))
-        every = dict({'guard': 60, 'inbound': self.poll_seconds, 'keepalive': 60, 'schedule': 30,
-                      'relay': 30, 'status': 10, 'artifacts': 5}, **self.config.get('intervals', {}))
+        every = dict({'guard': 60, 'inbound': self.poll_seconds, 'keepalive': 60, 'quick_keepalive': 15,
+                      'schedule': 30, 'relay': 30, 'status': 10, 'artifacts': 5}, **self.config.get('intervals', {}))
+        local_bus = None
         try:
+            try:
+                from anet_harnesses.local_collab import LocalCollabBus
+                local_bus = LocalCollabBus(self.root.parent)
+                local_bus.start()
+            except Exception as err:
+                self.log.warning('local collab bus unavailable: %s', err)
             # Status remains observable during validation, but NO guard, recovery,
             # provider, quick, binding, or relay admission starts before it finishes.
             if self.updater and self.updater.needs_validation():
@@ -421,7 +428,7 @@ class Daemon:
                     self._unless_held(self.engine.recover)()
                     self._every(every['inbound'], self._unless_held(self.provider.tick), 'inbound')
                     self._every(every['keepalive'], self._unless_held(self.engine.keepalive), 'keepalive')
-                    self._every(60, self._unless_held(self.quick.keepalive), 'quick-keepalive')
+                    self._every(every['quick_keepalive'], self._unless_held(self.quick.keepalive), 'quick-keepalive')
                     self._every(every['schedule'], self._unless_held(self.engine.schedule), 'schedule')
                 if self.relay:
                     self._every(.25, self._unless_held(self.bindings.tick), 'requester-bindings')
@@ -435,6 +442,8 @@ class Daemon:
                 if (self.root / 'stop').exists():
                     break
         finally:
+            if local_bus is not None:
+                local_bus.stop()
             if self.owner_input_endpoint:self.owner_input_endpoint.close()
             self.drain_delivery()
             if self.quick:

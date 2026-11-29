@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import mimetypes
 import os
@@ -17,11 +18,59 @@ from pathlib import Path
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
 from ..attachments import descriptors
 from ..platform.proc import background_options
+
+_DIRECT_ANET_SHA_CACHE = {}
+
+
+def resolve_direct_anet_binary(anet_path, data_dir):
+    """On Windows, bypass the maintenance proxy shim when a verified versioned anet.exe
+    is pinned in <data_dir>/maintenance/state.json.
+
+    The proxy shim re-execs the pinned binary via Go exec.Command without HideWindow /
+    CREATE_NO_WINDOW, which causes a visible black console window to flash whenever a
+    pythonw.exe background service invokes `anet.exe`. Calling the verified pinned binary
+    directly eliminates both the flash and the double cold-start while tracking updates."""
+    if sys.platform != 'win32' or not anet_path or not data_dir:
+        return anet_path
+    try:
+        root = Path(data_dir).expanduser().resolve()
+        state_path = root / 'maintenance' / 'state.json'
+        if not state_path.is_file():
+            return anet_path
+        st = json.loads(state_path.read_text(encoding='utf-8'))
+        if not isinstance(st, dict) or st.get('schema') != 1:
+            return anet_path
+        cur = st.get('current') or {}
+        cand = cur.get('path')
+        expected_sha = str(cur.get('sha256') or '').lower()
+        if not cand or len(expected_sha) != 64:
+            return anet_path
+        versions_dir = (root / 'maintenance' / 'versions').resolve()
+        cand_path = Path(cand).resolve()
+        if (cand_path.name.lower() != 'anet.exe' or not cand_path.is_file()
+                or cand_path.is_symlink() or versions_dir not in cand_path.parents):
+            return anet_path
+        stat = cand_path.stat()
+        cache_key = (str(cand_path), stat.st_mtime_ns, stat.st_size)
+        digest = _DIRECT_ANET_SHA_CACHE.get(cache_key)
+        if digest is None:
+            h = hashlib.sha256()
+            with cand_path.open('rb') as f:
+                for chunk in iter(lambda: f.read(1 << 20), b''):
+                    h.update(chunk)
+            digest = h.hexdigest().lower()
+            _DIRECT_ANET_SHA_CACHE[cache_key] = digest
+        if digest == expected_sha:
+            return str(cand_path)
+    except Exception:
+        pass
+    return anet_path
 
 TERMINAL = {'completed', 'failed', 'canceled', 'rejected'}
 MAX_REPLY_BODY_BYTES = 1_500_000
@@ -156,8 +205,11 @@ class AnetTransport:
 
     # --- plumbing ---
 
+    def _anet_bin(self):
+        return resolve_direct_anet_binary(self.anet, self.env.get('ANET_DATA_DIR'))
+
     def cli(self, *args, timeout=60):
-        r = subprocess.run([self.anet, *args], env=self.env, capture_output=True, text=True,
+        r = subprocess.run([self._anet_bin(), *args], env=self.env, capture_output=True, text=True,
                            encoding='utf-8', errors='replace', timeout=timeout, **background_options())
         if r.returncode:
             raise RuntimeError('anet %s failed: %s' % (args[0], r.stderr.strip()[:500]))
@@ -167,7 +219,7 @@ class AnetTransport:
     def mcp(self):
         with self._lock:
             if self._mcp is None or not self._mcp.alive():
-                self._mcp = MCP([self.anet], self.env)
+                self._mcp = MCP([self._anet_bin()], self.env)
             return self._mcp
 
     def call(self, name, args, timeout=60):
@@ -182,7 +234,7 @@ class AnetTransport:
 
     def waiter(self):
         """A separate MCP connection for long waits, so they do not hold up replies."""
-        return MCP([self.anet], self.env, client='taskd-wait')
+        return MCP([self._anet_bin()], self.env, client='taskd-wait')
 
     def close(self):
         with self._lock:
@@ -237,8 +289,18 @@ class AnetTransport:
                 'seq': m.get('anet.state_seq')}
 
     def get(self, task_id, history=100):
-        """One task with its history (the CLI reads it whole, without the MCP size bound)."""
-        t = self.cli('task', 'get', task_id, '--full', '--history', str(history), timeout=60)
+        """One task with its history. Uses persistent MCP fast-path when complete, falling back to CLI."""
+        t = None
+        try:
+            mcp = self.mcp()
+            if 'get_task' in mcp.tools:
+                candidate = self.call('get_task', {'task_id': task_id, 'history_length': history}, timeout=30)
+                if isinstance(candidate, dict) and candidate.get('id') == task_id and not candidate.get('truncated'):
+                    t = candidate
+        except Exception:
+            t = None
+        if t is None:
+            t = self.cli('task', 'get', task_id, '--full', '--history', str(history), timeout=60)
         m = t.get('metadata', {})
         msgs = []
         history = list(t.get('history') or [])

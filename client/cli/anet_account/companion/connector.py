@@ -9,9 +9,41 @@ from urllib.error import HTTPError
 CAP='team.portal.admit'
 VERSION='0.9.3'
 
+_DIRECT_ANET_SHA_CACHE={}
+
+def resolve_direct_anet_binary(anet_path, root):
+    if sys.platform!='win32' or not anet_path or not root:return anet_path
+    try:
+        base=Path(root).expanduser().resolve()
+        st_path=base/'maintenance'/'state.json'
+        if not st_path.is_file():return anet_path
+        st=json.loads(st_path.read_text(encoding='utf-8'))
+        if not isinstance(st,dict) or st.get('schema')!=1:return anet_path
+        cur=st.get('current') or {};cand=cur.get('path');expected=str(cur.get('sha256') or '').lower()
+        if not cand or len(expected)!=64:return anet_path
+        versions=(base/'maintenance'/'versions').resolve();cp=Path(cand).resolve()
+        if cp.name.lower()!='anet.exe' or not cp.is_file() or cp.is_symlink() or versions not in cp.parents:return anet_path
+        stat=cp.stat();key=(str(cp),stat.st_mtime_ns,stat.st_size)
+        digest=_DIRECT_ANET_SHA_CACHE.get(key)
+        if digest is None:
+            h=hashlib.sha256()
+            with cp.open('rb') as f:
+                for chunk in iter(lambda:f.read(1<<20),b''):h.update(chunk)
+            digest=h.hexdigest().lower();_DIRECT_ANET_SHA_CACHE[key]=digest
+        if digest==expected:return str(cp)
+    except Exception:pass
+    return anet_path
+
 def background_options(new_group=False):
     # pythonw/WSH parents have no console; redirecting pipes alone still opens one.
-    return {'creationflags':0x08000000 | (0x00000200 if new_group else 0)} if sys.platform=='win32' else {}
+    if sys.platform!='win32':return {}
+    opts={'creationflags':0x08000000 | (0x00000200 if new_group else 0)}
+    if hasattr(subprocess,'STARTUPINFO'):
+        si=subprocess.STARTUPINFO()
+        si.dwFlags|=getattr(subprocess,'STARTF_USESHOWWINDOW',0x00000001)
+        si.wShowWindow=getattr(subprocess,'SW_HIDE',0)
+        opts['startupinfo']=si
+    return opts
 
 def harness_launcher(folder):return folder/('harness-bridge.exe' if sys.platform=='win32' else 'harness-bridge')
 
@@ -721,7 +753,8 @@ def main():
     args.anet=str(Path(args.anet).resolve());env={**os.environ,'ANET_DATA_DIR':str(root)}
     def run(*cmd,decode=False,timeout=30):
         started=time.monotonic()
-        try:r=subprocess.run([args.anet,*cmd],env=env,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout,**background_options())
+        anet_exe=args.anet if (cmd and cmd[0]=='maintenance') else resolve_direct_anet_binary(args.anet,root)
+        try:r=subprocess.run([anet_exe,*cmd],env=env,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout,**background_options())
         except Exception as e:
             diagnostic_event(root,'anet-'+cmd[0] if 'anet-'+cmd[0] in DIAG_STAGES else 'anet-other','failed',diagnostic_error(e),elapsed_ms=(time.monotonic()-started)*1000);raise
         if args.action!='serve':diagnostic_event(root,'anet-'+cmd[0] if 'anet-'+cmd[0] in DIAG_STAGES else 'anet-other','failed' if r.returncode else 'ok','command_failed' if r.returncode else 'none',elapsed_ms=(time.monotonic()-started)*1000,exit_code=r.returncode)

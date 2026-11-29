@@ -524,12 +524,54 @@ def long_task_caps(raw):
     routing=c.get('routing') if isinstance(c.get('routing'),dict) else {}
     routing_view={k:routing[k] for k in ('planned_opt_in','fallback_is_reported') if type(routing.get(k)) is bool}
     if routing.get('submit_default')=='native_if_available':routing_view['submit_default']='native_if_available'
-    return {'protocol':'taskd/1','native':native_view or None,'routing':routing_view or None,'checkers':sorted(str(k)[:60] for k in checkers)[:40],
+    def _clean_models_obj(m_obj):
+        if not isinstance(m_obj,dict):return None
+        eff_set=('low','medium','high','xhigh','max')
+        avail=[]
+        for item in (m_obj.get('available') if isinstance(m_obj.get('available'),list) else [])[:16]:
+            if not isinstance(item,dict):continue
+            mid=item.get('id')
+            if not isinstance(mid,str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,64}',mid):continue
+            lbl=str(item.get('label') or mid)[:48]
+            ieff=[e for e in (item.get('efforts') if isinstance(item.get('efforts'),list) else []) if e in eff_set]
+            avail.append({'id':mid,'label':lbl,'efforts':ieff or ['low','medium','high','xhigh']})
+        dm=m_obj.get('default_model')
+        dm=dm if isinstance(dm,str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,64}',dm) else (avail[0]['id'] if avail else None)
+        de=m_obj.get('default_effort')
+        de=de if de in eff_set else 'medium'
+        geff=[e for e in (m_obj.get('efforts') if isinstance(m_obj.get('efforts'),list) else []) if e in eff_set] or ['low','medium','high','xhigh']
+        return {'default_model':dm,'default_effort':de,'efforts':geff,'available':avail}
+    models_view=_clean_models_obj(c.get('models'))
+    profiles_view=[]
+    for item in (c.get('profiles') if isinstance(c.get('profiles'),list) else [])[:16]:
+        if not isinstance(item,dict):continue
+        pid=item.get('id')
+        h=item.get('harness')
+        if not isinstance(pid,str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{1,39}',pid):continue
+        if h not in ('codex','claude_code','deepseek_harness'):continue
+        p_row={
+            'id':pid,
+            'name':str(item.get('name') or pid)[:40],
+            'harness':h,
+            'builtin':bool(item.get('builtin')),
+            'auth_ready':item.get('auth_ready') is not False,
+            'auth_hint':str(item.get('auth_hint') or '')[:80],
+            'default_model':item.get('default_model') if isinstance(item.get('default_model'),str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,64}',item['default_model']) else '',
+            'default_effort':item.get('default_effort') if item.get('default_effort') in ('auto','low','medium','high','xhigh') else 'auto',
+            'description':str(item.get('description') or '')[:80],
+        }
+        pm=_clean_models_obj(item.get('models'))
+        if pm:p_row['models']=pm
+        profiles_view.append(p_row)
+    out={'protocol':'taskd/1','native':native_view or None,'routing':routing_view or None,'checkers':sorted(str(k)[:60] for k in checkers)[:40],
             'concurrency':limit('concurrency',1000),
             'scheduling':{'scope':'phase','desktop_concurrency':1,'background_unlimited':c['scheduling'].get('background_unlimited') is True} if isinstance(c.get('scheduling'),dict) and c['scheduling'].get('scope')=='phase' else None,
             'gui':platform.get('gui') is True,'os':str(platform.get('os',''))[:20],
             'modes':[m for m in ('quick','long') if m in (c.get('modes') if isinstance(c.get('modes'),list) else ['long'])] or ['long'],
             'review':c.get('review') is True,'max_hours':limit('max_hours',8760),'max_steps':limit('max_steps',100000)}
+    if models_view:out['models']=models_view
+    if profiles_view:out['profiles']=profiles_view
+    return out
 
 def onboarding(a, t):
     recovery=f"这是原连接的恢复任务，必须复用原 AID {a['aid']} 和原数据目录；下面的新建身份步骤不适用。恢复链接只接受这个原身份，不创建新电脑记录。\n" if a.get('aid') else ''
@@ -841,6 +883,11 @@ class Handler(BaseHTTPRequestHandler):
                     if path=='/api/node/diagnostics':
                         self.rate('install:'+a['id'],300);return self.respond(store_install_report(c,a,d.get('report')))
                     if path=='/api/node/info':return self.respond({k:a[k] for k in ['id','aid','kind','name','executor','last_seen','node_connected','policy_ok','executor_ready']}|{'agent_id':a['id']})
+                    if path=='/api/node/graph' and method in ('GET','POST'):
+                        self.rate('graph:'+a['id'],240)
+                        u=one(c,'SELECT * FROM users WHERE id=? AND enabled=1',(a['owner_id'],))
+                        if not u:raise Problem('账户不可用',403)
+                        return self.respond(graph_view(c,u))
                     if path=='/api/node/directory' and method=='POST':
                         rows=c.execute("SELECT a.*,u.name owner_name FROM agents a JOIN users u ON u.id=a.owner_id WHERE a.kind='agent' AND a.aid IS NOT NULL AND a.enabled=1 AND u.enabled=1 AND (a.owner_id=? OR a.visibility='public') ORDER BY a.name,a.id",(a['owner_id'],)).fetchall()
                         result=[]
@@ -883,7 +930,7 @@ class Handler(BaseHTTPRequestHandler):
                             matching=matching and auth['configured'] and auth['authorized']
                         caps=d.get('capabilities') if a['kind']=='agent' and isinstance(d.get('capabilities'),dict) else None
                         caps=json.dumps(caps,ensure_ascii=False) if caps and long_task_caps(json.dumps(caps)) else None
-                        if caps and len(caps)>8192:caps=None
+                        if caps and len(caps)>24576:caps=None
                         work=clean_work(d.get('work')) if a['kind']=='agent' and matching else None
                         c.execute('UPDATE agents SET last_seen=?,policy_ok=?,executor_ready=?,node_connected=?,capabilities=?,requester_ready=?,runtime=?,work=? WHERE id=?',(now(),bool(d.get('policy_ok')) if a['kind']=='agent' else False,bool(d.get('executor_ready') and matching) if a['kind']=='agent' else False,bool(d.get('connected')),caps,d.get('requester_ready') is True,json.dumps(clean_runtime(d.get('runtime')),ensure_ascii=False) if a['kind']=='agent' and clean_runtime(d.get('runtime')) else None,json.dumps(work,ensure_ascii=False) if work else None,a['id']))
                         if not work or not work.get('content_synced'):

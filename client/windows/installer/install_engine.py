@@ -142,6 +142,15 @@ def lock_free(path):
   except OSError:return False
  return True
 
+def stop_running_frontend(program):
+ if os.name!='nt':return
+ try:
+  prefix=str(plain(program)).replace("'","''")+'\\'
+  ps="Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'ANetDesktop.exe' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith('"+prefix+"',[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+  execute(['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',ps],timeout=15)
+  time.sleep(.4)
+ except Exception:pass
+
 def stop_managed_requester(node):
  task=node/'taskd'
  if lock_free(task/'daemon.lock') and lock_free(task/'supervise.lock'):return
@@ -244,6 +253,7 @@ def install(args,payload,m):
  python_files=copy_group(payload,m,'python',pythonroot,link=getattr(args,'private_payload',False))
  harness_files=copy_group(payload,m,'harness-runtime',harnessroot,link=getattr(args,'private_payload',False))
  # New code is staged, checked and renamed as one immutable frontend version.
+ stop_running_frontend(program)
  if dest.exists():
   front=[{'path':x['path'][9:],'bytes':x['bytes'],'sha256':x['sha256']} for x in m['files'] if x['path'].startswith('frontend/')]
   for f in front:
@@ -531,6 +541,7 @@ def maintenance(args):
  if args.action=='uninstall':
   # Code only, exact owned frontend. Preserve stable runtime/backend/node and
   # every unknown file. Active service has no dependency on versioned frontend.
+  stop_running_frontend(program)
   root=within(P(current['frontend_root']),program)
   verify_files(root,current['frontend_files'])
   for f in current['frontend_files']:within(root/f['path'],root).unlink()

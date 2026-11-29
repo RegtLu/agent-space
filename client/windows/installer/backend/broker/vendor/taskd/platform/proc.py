@@ -22,7 +22,13 @@ def background_options(*, new_group=False):
     """
     if sys.platform != 'win32':
         return {}
-    return {'creationflags': 0x08000000 | (0x00000200 if new_group else 0)}
+    opts = {'creationflags': 0x08000000 | (0x00000200 if new_group else 0)}
+    if hasattr(subprocess, 'STARTUPINFO'):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 0x00000001)
+        si.wShowWindow = getattr(subprocess, 'SW_HIDE', 0)
+        opts['startupinfo'] = si
+    return opts
 
 
 class ProcResult:

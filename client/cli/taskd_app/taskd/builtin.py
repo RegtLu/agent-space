@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
 from .checkers.generic import GENERIC
 from .checkers.eps_preflight import EpsPreflightChecker
 from .checkers.windows_uia import WINDOWS
+from .executors.claude_cli import ClaudeCliExecutor
 from .executors.codex import CodexExecutor
 from .executors.command import CommandExecutor
 from .executors.harness_provider import (WorkBuddyLocalExecutor, TaskdHarnessExecutor,
     build_workbuddy_local, build_sdk_provider)
 from .probes.windows_desktop import WindowsDesktopProbe
+from .profile_router import ProfileRouter
 from .protocol import DEFAULT_LIMITS, PROTOCOL
 from .requesters.codex import CodexRequester
 from .resources import capacity
 from .transports.anet import AnetTransport
 
-EXECUTORS = {'codex': CodexExecutor, 'command': CommandExecutor,
+EXECUTORS = {'codex': CodexExecutor, 'claude_code': ClaudeCliExecutor, 'command': CommandExecutor,
              'workbuddy_local': WorkBuddyLocalExecutor, 'harness_sdk': TaskdHarnessExecutor}
 CHECKERS = {c.name: c for c in GENERIC + WINDOWS + (EpsPreflightChecker,)}
 PROBES = {'windows_desktop': WindowsDesktopProbe}
@@ -40,7 +43,19 @@ def make_executor(cfg):
         return CodexExecutor(command=cfg.get('command'), sandbox=cfg.get('sandbox', 'workspace-write'),
                              model=cfg.get('model'), codex_home=cfg.get('codex_home'), config=cfg.get('config', ()),
                              native_goals=cfg.get('native_goals', True), native_endpoint=cfg.get('native_endpoint'),
-                             native_token_file=cfg.get('native_token_file'))
+                             native_token_file=cfg.get('native_token_file'),
+                             approval_policy=cfg.get('approval_policy'),
+                             mcp_auto_confirm=cfg.get('mcp_auto_confirm', ()),
+                             preauthorize_permissions=cfg.get('preauthorize_permissions', False),
+                             native_response_bytes=cfg.get('native_response_bytes', 64 * 1024 * 1024),
+                             reasoning_effort=cfg.get('reasoning_effort'),
+                             slim_desktop_bloat=cfg.get('slim_desktop_bloat', True),
+                             keep_plugins=cfg.get('keep_plugins', ()))
+    if kind == 'claude_code':
+        return ClaudeCliExecutor(command=cfg.get('command'),
+                                 permission_mode=cfg.get('permission_mode', 'acceptEdits'),
+                                 model=cfg.get('model'),
+                                 reasoning_effort=cfg.get('reasoning_effort'))
     if kind == 'command':
         return CommandExecutor(cfg['command'], cfg.get('args', ()), cfg.get('env'))
     if kind == 'workbuddy_local':
@@ -136,6 +151,8 @@ def capabilities(cfg, executor, checkers, reviewer):
                      'phase_desktop_requirement': 1, 'system_error_delivery': 1},
         'executors': [executor.name] if executor else [],
         'executor_caps': executor.describe()['caps'] if executor else {},
+        'models': executor.model_options() if executor and hasattr(executor, 'model_options') else None,
+        'profiles': (ProfileRouter(Path((cfg.get('transport') or {}).get('data_dir') or os.environ.get('ANET_DATA_DIR') or (Path.home() / '.anet')), executor, cfg).capabilities_profiles() or None) if executor else None,
         'checkers': {n: c.version for n, c in sorted(checkers.items())},
         'platform': {'os': sys.platform, 'gui': bool(cfg.get('probes'))},
         'review': reviewer is not None,

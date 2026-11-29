@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import re
 import threading
 import time
 
@@ -14,6 +15,22 @@ EVENTS = frozenset({'accepted', 'planning', 'running', 'verifying', 'awaiting_ap
     'executor_finished', 'checks_started', 'checks', 'checks_advanced', 'phase_done',
     'plan', 'step', 'review', 'replan', 'environment_wait', 'interrupted', 'milestone_done', 'diagnostic_progress'})
 PROGRESS = frozenset({'checks_advanced', 'phase_done', 'milestone_done', 'diagnostic_progress'})
+_SECRET_PATTERNS = re.compile(r'(?:sk-[A-Za-z0-9_-]{12,}|anet_[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._-]{12,})', re.IGNORECASE)
+_ABS_PATH_RE = re.compile(r'(?:[A-Za-z]:\\|/(?:Users|home|var|tmp|private|opt|etc)/)[^\s"\'`]+')
+
+
+def sanitize_detail(value, limit=120):
+    """Strip credentials and long local path prefixes from live progress summaries."""
+    if not isinstance(value, str):
+        return ''
+    text = ' '.join(value.split())
+    text = _SECRET_PATTERNS.sub('[redacted]', text)
+    def _shorten_path(match):
+        raw = match.group(0).replace('\\', '/').rstrip('/')
+        parts = [p for p in raw.split('/') if p]
+        return '/'.join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else '')
+    text = _ABS_PATH_RE.sub(_shorten_path, text)
+    return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
 def emit(event):
@@ -22,15 +39,38 @@ def emit(event):
         callback(event)
 
 
+def emit_step(kind, label, detail='', preview=None):
+    """Emit a sanitized live progress step for real-time peer transparency."""
+    step_cb = getattr(_local, 'step_callback', None)
+    if not step_cb:
+        return
+    item = {
+        'kind': str(kind or 'working')[:32],
+        'label': sanitize_detail(str(label or ''), 80),
+        'detail': sanitize_detail(detail, 120) if detail else '',
+        'at': round(time.time(), 2),
+    }
+    if preview:
+        item['preview'] = sanitize_detail(str(preview), 400)
+    try:
+        step_cb(item)
+    except Exception:
+        pass
+
+
 @contextmanager
-def execution(activity, task_id, timeout, purpose='execution'):
+def execution(activity, task_id, timeout, purpose='execution', on_step=None):
     previous = getattr(_local, 'callback', None)
+    previous_step = getattr(_local, 'step_callback', None)
     activity.record(task_id, 'executor_started', timeout=timeout, purpose=purpose)
     _local.callback = lambda event: activity.record(task_id, event)
+    if on_step is not None:
+        _local.step_callback = on_step
     try:
         yield
     finally:
         _local.callback = previous
+        _local.step_callback = previous_step
         activity.record(task_id, 'executor_finished', purpose=purpose)
 
 

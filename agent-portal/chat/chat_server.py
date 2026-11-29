@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sys
 import json
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from chat_service import Service, ChatError
 
 
@@ -26,6 +26,8 @@ def make_handler(portal, service):
                 if parsed.query or parsed.fragment or self.headers.get('Transfer-Encoding'):
                     raise ChatError('请求地址或格式无效。')
                 external = path.startswith('/api/v1/')
+                node_chat = (not external and path.startswith('/api/chat/')
+                             and self.headers.get('Authorization', '').startswith('Bearer '))
                 if external:
                     auth = self.headers.get('Authorization', '')
                     if not auth.startswith('Bearer '):
@@ -33,6 +35,12 @@ def make_handler(portal, service):
                     principal = service.authenticate(auth[7:], 'chat:read' if method == 'GET' else 'chat:write')
                     user_id = principal['user_id']
                     path = '/api/chat/' + path[len('/api/v1/'):]
+                elif node_chat:
+                    if self.headers.get('Origin') and self.headers['Origin'] != portal.BASE:
+                        raise ChatError('不接受跨站请求。', 403)
+                    with portal.db() as c:
+                        node = self.node(c)
+                    user_id, principal = node['owner_id'], None
                 else:
                     if self.headers.get('Origin') and self.headers['Origin'] != portal.BASE:
                         raise ChatError('不接受跨站请求。', 403)
@@ -45,7 +53,8 @@ def make_handler(portal, service):
                         length = int(self.headers.get('Content-Length', '0'))
                     except ValueError:
                         raise ChatError('请求格式无效。')
-                    if not 0 <= length <= 60000:
+                    max_len = 3_800_000 if (method == 'POST' and path.endswith('/messages')) else 60_000
+                    if not 0 <= length <= max_len:
                         raise ChatError('请求内容过大。', 413)
                     try:
                         data = json.loads(self.rfile.read(length) or b'{}')
@@ -63,14 +72,50 @@ def make_handler(portal, service):
                 elif path == '/api/chat/conversations' and method == 'POST':
                     result = service.create_conversation(user_id, data, principal)
                     status = 201
-                elif match := re.fullmatch(r'/api/chat/conversations/([a-f0-9]{32})(/messages)?', path):
-                    if method == 'GET' and not match[2]:
-                        result = service.conversation(user_id, match[1], principal)
-                    elif method == 'POST' and match[2]:
-                        result = service.send(user_id, match[1], data, principal)
+                elif match := re.fullmatch(r'/api/chat/conversations/([a-f0-9]{32})(/messages|/events|/cancel)?', path):
+                    conv_id, sub = match[1], match[2]
+                    if method == 'GET' and not sub:
+                        result = service.conversation(user_id, conv_id, principal)
+                    elif method == 'GET' and sub == '/events':
+                        service.owned(user_id, conv_id, principal)
+                        self.connection.settimeout(None)
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                        self.send_header('Cache-Control', 'no-cache, no-store')
+                        self.send_header('X-Accel-Buffering', 'no')
+                        self.send_header('Connection', 'close')
+                        self.end_headers()
+                        self.close_connection = True
+                        for event_name, payload in service.stream_events(user_id, conv_id, principal):
+                            chunk = ('event: ' + event_name + '\ndata: ' + payload + '\n\n').encode('utf-8')
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        return
+                    elif method == 'POST' and sub == '/messages':
+                        result = service.send(user_id, conv_id, data, principal)
+                        status = 202
+                    elif method == 'POST' and sub == '/cancel':
+                        result = service.cancel(user_id, conv_id, principal)
                         status = 202
                     else:
                         raise ChatError('请求方法无效。', 405)
+                elif (match := re.fullmatch(r'/api/chat/conversations/([a-f0-9]{32})/files/([a-f0-9]{32})/([0-9]{1,2})', path)) and method == 'GET':
+                    fp, mtype, fname, inline_ok = service.attachment_file(
+                        user_id, match[1], match[2], int(match[3]), principal
+                    )
+                    raw_bytes = fp.read_bytes()
+                    disp = 'inline' if inline_ok else f"attachment; filename*=UTF-8''{quote(fname)}"
+                    self.send_response(200)
+                    self.send_header('Content-Type', mtype)
+                    self.send_header('Content-Length', str(len(raw_bytes)))
+                    self.send_header('Content-Disposition', disp)
+                    self.send_header('Cache-Control', 'private, max-age=3600')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    self.end_headers()
+                    self.wfile.write(raw_bytes)
+                    return
+                elif (match := re.fullmatch(r'/api/chat/conversations/([a-f0-9]{32})/queue/([a-f0-9]{32})', path)) and method == 'DELETE':
+                    result = service.cancel_queued(user_id, match[1], match[2], principal)
                 elif not external and path == '/api/access-tokens' and method == 'GET':
                     result = service.tokens(user_id)
                 elif not external and path == '/api/access-tokens' and method == 'POST':

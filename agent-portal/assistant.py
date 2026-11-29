@@ -6,7 +6,7 @@ sees what the signed-in user may see. Anything that leaves for another agent is
 stored as a pending action and sent by the user's own ANet identity only after
 the user approves it. Python standard library only.
 """
-import hashlib, json, os, re, secrets, shutil, subprocess, tempfile, threading, time
+import hashlib, json, os, queue, re, secrets, shutil, subprocess, tempfile, threading, time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -90,25 +90,158 @@ class DeepSeek:
             raise Unavailable('模型服务暂时连不上，请稍后再试。') from None
 
 
+class _PersistentMCP:
+    """Reusable `anet mcp` JSON-RPC stdio client to avoid per-request CLI cold starts."""
+    def __init__(self, exe, data_dir):
+        self.exe, self.data_dir = exe, str(data_dir)
+        Path(self.data_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.proc = subprocess.Popen(
+            [exe, 'mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**os.environ, 'ANET_DATA_DIR': self.data_dir}, text=True, encoding='utf-8', bufsize=1)
+        self.responses = queue.Queue()
+        self.serial = 0
+        self.lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.rpc('initialize', {'protocolVersion': '2024-11-05', 'capabilities': {},
+                                'clientInfo': {'name': 'agent-portal', 'version': '1'}}, timeout=15)
+        self._write({'jsonrpc': '2.0', 'method': 'notifications/initialized'})
+        self.tools = {t['name'] for t in self.rpc('tools/list', {}, timeout=15).get('tools', [])}
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                line = line.strip()
+                if line:
+                    try:
+                        self.responses.put(json.loads(line))
+                    except ValueError:
+                        continue
+        finally:
+            self.responses.put(EOFError('anet mcp exited'))
+
+    def _write(self, payload):
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        self.proc.stdin.flush()
+
+    def rpc(self, method, params, timeout=30):
+        with self.lock:
+            self.serial += 1
+            serial = self.serial
+            self._write({'jsonrpc': '2.0', 'id': serial, 'method': method, 'params': params})
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError('anet mcp timeout: ' + method)
+                try:
+                    value = self.responses.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError('anet mcp timeout: ' + method) from None
+                if isinstance(value, Exception):
+                    raise RuntimeError(str(value))
+                if value.get('id') != serial:
+                    continue
+                if 'error' in value:
+                    raise RuntimeError(str(value['error'].get('message', value['error'])))
+                return value['result']
+
+    def call(self, name, args, timeout=30):
+        r = self.rpc('tools/call', {'name': name, 'arguments': args}, timeout=timeout)
+        text = ' '.join(c.get('text', '') for c in r.get('content', []) if c.get('type') == 'text')
+        if r.get('isError'):
+            raise RuntimeError(text[:300] or (name + ' failed'))
+        if isinstance(r.get('structuredContent'), dict):
+            return r['structuredContent']
+        return json.loads(text)
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+def _mcp_norm_state(value):
+    s = (value or '').lower()
+    if s.startswith('task_state_'):
+        s = s[len('task_state_'):]
+    return s.replace('_', '-')
+
+
+def _mcp_message_text(m):
+    return '\n'.join(p['text'] for p in (m or {}).get('parts', []) if isinstance(p.get('text'), str))
+
+
 class Node:
     """The user's own ANet identity on the server (one data directory per user)."""
+    _pool_lock = threading.Lock()
+    _mcp_pool = {}
+    _status_cache = {}
+    STATUS_TTL = 15.0
+
     def __init__(self, p, user_id):
         self.p, self.user_id = p, user_id
         self.dir = Path(p.DATA) / 'assistants' / user_id
 
-    def run(self, *cmd, timeout=30):
+    def _exe(self):
         exe = os.environ.get('ANET_BIN') or shutil.which('anet')
         if not exe:
             raise Unavailable('服务器上没有安装 anet，无法发出任务。')
+        return exe
+
+    def _mcp_call(self, tool_name, args, timeout=30):
+        if os.environ.get('ANET_DISABLE_PERSISTENT_MCP') == '1':
+            return None
+        exe = self._exe()
+        key = (exe, str(self.dir))
+        with self._pool_lock:
+            client = self._mcp_pool.get(key)
+            if client is None or not client.alive():
+                try:
+                    client = _PersistentMCP(exe, self.dir)
+                    self._mcp_pool[key] = client
+                except Exception:
+                    return None
+        if tool_name not in client.tools:
+            return None
+        try:
+            return client.call(tool_name, args, timeout=timeout)
+        except Exception:
+            with self._pool_lock:
+                old = self._mcp_pool.pop(key, None)
+                if old:
+                    old.close()
+            return None
+
+    def run(self, *cmd, timeout=30):
+        exe = self._exe()
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         r = subprocess.run([exe, *cmd], env={**os.environ, 'ANET_DATA_DIR': str(self.dir)}, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
         if r.returncode:
             raise RuntimeError(clip(r.stderr.strip() or r.stdout.strip(), 300))
         return r.stdout
 
-    def status(self):
+    def status(self, fresh=False):
+        key = str(self.dir)
+        now = time.monotonic()
+        if not fresh:
+            cached = self._status_cache.get(key)
+            if cached and now - cached[0] < self.STATUS_TTL:
+                return cached[1]
         try:
-            return json.loads(self.run('status', '--json'))
+            mcp_res = self._mcp_call('node_status', {}, timeout=10)
+            if isinstance(mcp_res, dict) and mcp_res.get('aid'):
+                self._status_cache[key] = (now, mcp_res)
+                return mcp_res
+            res = json.loads(self.run('status', '--json'))
+            if isinstance(res, dict) and res.get('aid'):
+                self._status_cache[key] = (now, res)
+            return res
         except Unavailable:
             raise
         except Exception:
@@ -119,7 +252,7 @@ class Node:
         s = self.status()
         if not s:
             self.run('up', timeout=60)
-            s = self.status()
+            s = self.status(fresh=True)
         if not s or not s.get('aid'):
             raise Unavailable('助手身份启动失败，请联系管理员。')
         aid = s['aid']
@@ -128,7 +261,7 @@ class Node:
             name = 'assistant-' + self.user_id[:8]
             self.run('hub-register', self.p.HUB, '--name', name, '--passphrase-later', timeout=90)
             for _ in range(20):
-                s = self.status() or {}
+                s = self.status(fresh=True) or {}
                 if (s.get('hub') or {}).get('state') == 'registered':
                     break
                 time.sleep(1)
@@ -138,14 +271,27 @@ class Node:
             c.execute('INSERT INTO assistants(user_id,aid,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET aid=excluded.aid', (self.user_id, aid, self.p.now()))
         return aid
 
-    def delegate(self, aid, goal):
+    def delegate(self, aid, goal, files=None):
+        args = {'to': aid, 'text': goal, 'return_immediately': True, 'history_length': 0}
+        if files:
+            args['files'] = files
+        mcp_res = self._mcp_call('send_message', args, timeout=90 if files else 60)
+        if isinstance(mcp_res, dict) and isinstance(mcp_res.get('id'), str) and TASK_ID.fullmatch(mcp_res['id']):
+            return mcp_res['id']
         out = self.run('delegate', aid, goal, timeout=60)
         m = TASK_ID.search(out)
         if not m:
             raise RuntimeError('anet 没有返回任务编号')
         return m.group(0)
 
+    def pull_files(self, task_id, out_dir):
+        Path(out_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        return self.run('pull', task_id, '--out', str(out_dir), timeout=90)
+
     def message(self, task_id, text):
+        mcp_res = self._mcp_call('send_message', {'task_id': task_id, 'text': text, 'return_immediately': True, 'history_length': 0}, timeout=60)
+        if isinstance(mcp_res, dict) and mcp_res.get('id'):
+            return
         with tempfile.NamedTemporaryFile('w', suffix='.txt', encoding='utf-8', delete=False) as f:
             f.write(text)
         try:
@@ -153,7 +299,39 @@ class Node:
         finally:
             os.unlink(f.name)
 
+    def cancel(self, task_id):
+        mcp_res = self._mcp_call('cancel_task', {'task_id': task_id}, timeout=30)
+        if isinstance(mcp_res, dict):
+            return mcp_res
+        self.message(task_id, json.dumps({'taskd': 'cancel', 'protocol': 'taskd/1'}))
+        return {'requested': True}
+
     def thread(self, task_id):
+        mcp_res = self._mcp_call('get_task', {'task_id': task_id, 'history_length': 100}, timeout=30)
+        if isinstance(mcp_res, dict) and mcp_res.get('id') == task_id and isinstance(mcp_res.get('metadata'), dict):
+            meta = mcp_res['metadata']
+            hist = list(mcp_res.get('history') or [])
+            current = (mcp_res.get('status') or {}).get('message')
+            if current and not any(x.get('messageId') == current.get('messageId') for x in hist):
+                hist.append(current)
+            messages = []
+            for x in hist:
+                role = x.get('role', '')
+                sender = 'me' if role == 'ROLE_USER' else 'them' if role == 'ROLE_AGENT' else role
+                fparts = [
+                    {'name': str(p.get('filename') or 'file')[:120], 'media_type': str(p.get('mediaType') or p.get('mimeType') or '')[:80]}
+                    for p in (x.get('parts') or [])
+                    if isinstance(p, dict) and ('raw' in p or 'url' in p or 'filename' in p)
+                ]
+                messages.append({'msg_id': x.get('messageId'), 'from': sender, 'body': _mcp_message_text(x), 'files': fparts})
+            return {
+                'interaction_id': task_id,
+                'role': 'outbound' if meta.get('anet.role') == 'requester' else meta.get('anet.role'),
+                'peer': meta.get('anet.peer_aid'),
+                'state': _mcp_norm_state((mcp_res.get('status') or {}).get('state')),
+                'messages': messages,
+                'metadata': meta,
+            }
         return json.loads(self.run('thread', task_id, timeout=30)).get('thread') or {}
 
 

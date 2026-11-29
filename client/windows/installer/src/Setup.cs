@@ -76,7 +76,7 @@ namespace ANetSetup {
   static object Value(string id,string name,string state,string detail){return new {id=id,name=name,state=state,detail=detail};}
   static string Run(string exe,string args,int timeout,string input=null,bool allowError=false){
    var si=new ProcessStartInfo(exe,args){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=input!=null,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
-   using(var p=Process.Start(si)){var output=p.StandardOutput.ReadToEndAsync();var err=p.StandardError.ReadToEndAsync();if(input!=null){using(var writer=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){writer.WriteLine(input);}}if(!p.WaitForExit(timeout))throw new Exception("operation_unconfirmed_no_retry");string o=output.GetAwaiter().GetResult();err.GetAwaiter().GetResult();if(o.Length>2*1024*1024)throw new Exception("bounded_response_exceeded");if(p.ExitCode!=0&&!allowError)throw new Exception(o.Length>0?o:"finite_operation_failed");return o;}
+   using(var p=Process.Start(si)){var output=p.StandardOutput.ReadToEndAsync();var err=p.StandardError.ReadToEndAsync();if(input!=null){using(var writer=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){writer.WriteLine(input);}}if(!p.WaitForExit(timeout)){try{p.Kill();}catch{}throw new Exception("operation_unconfirmed_no_retry");}string o=output.GetAwaiter().GetResult();err.GetAwaiter().GetResult();if(o.Length>2*1024*1024)throw new Exception("bounded_response_exceeded");if(p.ExitCode!=0&&!allowError)throw new Exception(o.Length>0?o:"finite_operation_failed");return o;}
   }
   static void NoReparse(string path){for(var p=new DirectoryInfo(Path.GetFullPath(path));p!=null;p=p.Parent)if(p.Exists&&(p.Attributes&FileAttributes.ReparsePoint)!=0)throw new Exception("reparse_path_refused");}
   static void Cleanup(string dir){
@@ -210,16 +210,44 @@ namespace ANetSetup {
    }catch(Exception ex){Console.WriteLine(Json.Serialize(new {schema="anet-bootstrap/1",state="failed",reason=ex.Message.Length>2048?"bounded_operation_failed":ex.Message,business_tasks_sent=0}));return 1;}
   }
   sealed class Wizard:Form {
-   readonly Button install=new Button(),repair=new Button(),uninstall=new Button(),rollback=new Button(),open=new Button();readonly Label detail=new Label();
-   public Wizard(){Text="ANet Desktop 安装";Size=new Size(660,440);StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;BackColor=Color.FromArgb(14,22,39);ForeColor=Color.White;Font=new Font("Microsoft YaHei UI",10);
-    var title=new Label{Text="连接你的智能体网络",Font=new Font("Microsoft YaHei UI",23,FontStyle.Bold),Location=new Point(36,32),AutoSize=true};Controls.Add(title);
-    detail.Text="一次安装，准备 Python、ANet 与任务服务。\r\n已有节点、任务记录和来源绑定会保留。\r\n\r\n首次运行需要完成官方账号登录。\r\n安装程序未签名；上游依赖按官方签名或 SHA-256 核验。";detail.SetBounds(38,105,570,172);detail.ForeColor=Color.FromArgb(176,192,218);Controls.Add(detail);
-    SetupButton(install,"安装并准备",36,290);SetupButton(repair,"修复",190,290);SetupButton(rollback,"回滚前端",300,290);SetupButton(uninstall,"卸载前端",430,290);SetupButton(open,"打开客户端",36,340);open.Enabled=false;
+   readonly Button install=new Button(),repair=new Button(),uninstall=new Button(),rollback=new Button(),open=new Button();
+   readonly Label detail=new Label();
+   readonly ProgressBar bar=new ProgressBar();
+   public Wizard(){Text="ANet Desktop 安装";Size=new Size(660,465);StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;BackColor=Color.FromArgb(14,22,39);ForeColor=Color.White;Font=new Font("Microsoft YaHei UI",10);
+    var title=new Label{Text="连接你的智能体网络",Font=new Font("Microsoft YaHei UI",23,FontStyle.Bold),Location=new Point(36,28),AutoSize=true};Controls.Add(title);
+    detail.Text="一次安装，准备 Python、ANet 与任务服务。\r\n已有节点、任务记录和来源绑定会保留。\r\n\r\n首次运行需要完成官方账号登录。\r\n安装程序未签名；上游依赖按官方签名或 SHA-256 核验。";detail.SetBounds(38,96,570,158);detail.ForeColor=Color.FromArgb(176,192,218);Controls.Add(detail);
+    bar.SetBounds(38,262,570,12);bar.Style=ProgressBarStyle.Blocks;bar.Value=0;bar.Visible=false;Controls.Add(bar);
+    SetupButton(install,"安装并准备",36,294);SetupButton(repair,"修复",190,294);SetupButton(rollback,"回滚前端",300,294);SetupButton(uninstall,"卸载前端",430,294);SetupButton(open,"打开客户端",36,346);open.Enabled=false;
     install.Click+=async(s,e)=>await Action("install");repair.Click+=async(s,e)=>await Action("repair");rollback.Click+=async(s,e)=>await Action("rollback");uninstall.Click+=async(s,e)=>await Action("uninstall");
     open.Click+=(s,e)=>{string current=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ANetDesktop/current.json");var r=Read(current);string front=Program.Text(r,"frontend_root");Process.Start(new ProcessStartInfo(Path.Combine(front,"ANetDesktop.exe"),"--runtime "+Quote(Path.Combine(front,"install/runtime.json"))){UseShellExecute=true});Close();};
    }
    void SetupButton(Button b,string text,int x,int y){b.Text=text;b.SetBounds(x,y,text.Length>4?145:105,36);b.BackColor=Color.FromArgb(39,87,184);b.ForeColor=Color.White;b.FlatStyle=FlatStyle.Flat;Controls.Add(b);}
-   async Task Action(string action){foreach(Control c in Controls)if(c is Button)c.Enabled=false;detail.Text="正在核验安装包并准备运行环境…\r\n请保留此窗口，通常需要一到两分钟。";try{string value=await Task.Run(()=>Engine(action,new[]{"--start-services"}));var result=Json.Deserialize<Dictionary<string,object>>(value);detail.Text=Text(result,"state")=="installed"?"客户端与依赖已安装。\r\n打开客户端后完成官方登录。\r\n已有节点设置与任务记录均保留。":value;open.Enabled=action!="uninstall";}catch(Exception ex){detail.Text="安装未确认完成。\r\n"+ex.Message;}finally{install.Enabled=repair.Enabled=rollback.Enabled=uninstall.Enabled=true;}}
+   async Task Action(string action){
+    foreach(Control c in Controls)if(c is Button)c.Enabled=false;
+    var sw=Stopwatch.StartNew();
+    bar.Visible=true;bar.Style=ProgressBarStyle.Marquee;bar.MarqueeAnimationSpeed=28;
+    var tick=new Timer{Interval=500};
+    tick.Tick+=(s,e)=>{
+     int sec=(int)sw.Elapsed.TotalSeconds;
+     string stage=sec<12?"1/3 正在校验并解压内置运行环境":(sec<32?"2/3 正在部署客户端与智能体组件":"3/3 正在校验本地连接服务与启动项");
+     detail.Text=String.Format("{0}（已用 {1}s）…\r\n请保留此窗口，正在后台高速处理中，不会卡住。",stage,sec);
+    };
+    tick.Start();
+    detail.Text="1/3 正在校验并解压内置运行环境（已用 0s）…\r\n请保留此窗口，正在后台高速处理中，不会卡住。";
+    try{
+     string value=await Task.Run(()=>Engine(action,new[]{"--start-services"}));
+     tick.Stop();bar.Style=ProgressBarStyle.Continuous;bar.Value=100;
+     var result=Json.Deserialize<Dictionary<string,object>>(value);
+     detail.Text=Text(result,"state")=="installed"?String.Format("客户端与依赖已安装完成（耗时 {0:0.0}s）。\r\n点击下方「打开客户端」即可登录并连接。\r\n已有节点设置与任务记录均已完整保留。",sw.Elapsed.TotalSeconds):value;
+     open.Enabled=action!="uninstall";
+    }catch(Exception ex){
+     tick.Stop();bar.Visible=false;
+     detail.Text="安装未确认完成：\r\n"+ex.Message;
+    }finally{
+     tick.Dispose();
+     install.Enabled=repair.Enabled=rollback.Enabled=uninstall.Enabled=true;
+    }
+   }
   }
  }
 }

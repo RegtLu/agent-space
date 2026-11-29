@@ -149,10 +149,10 @@ class _Exclusive:
 
 class ClaudeCodeAdapter(_Exclusive):
     id='claude_code'
-    def __init__(self,ledger,cli_path,client_factory=None,native_inputs=None,permission_mode=None):
+    def __init__(self,ledger,cli_path,client_factory=None,native_inputs=None,permission_mode=None,on_event=None):
         if permission_mode not in (None,'default','acceptEdits'):
             raise ValueError('Claude permission_mode must be default or acceptEdits')
-        super().__init__(ledger);self.cli_path=str(Path(cli_path).resolve());self.client_factory=client_factory;self.live={};self.cancelled=set();self.native_inputs=native_inputs;self.permission_mode=permission_mode
+        super().__init__(ledger);self.cli_path=str(Path(cli_path).resolve());self.client_factory=client_factory;self.live={};self.cancelled=set();self.native_inputs=native_inputs;self.permission_mode=permission_mode;self.on_event=on_event
     def create(self,local_id,workspace):
         self.ledger.bind(local_id,self.id,str(uuid.uuid4()),workspace,'official-agent-sdk/stdio');return self.ledger.session(local_id)
     def restore(self,local_id):
@@ -191,7 +191,24 @@ class ClaudeCodeAdapter(_Exclusive):
                         origin=getattr(message,'origin',None)
                         foreign_interval=not (origin is None or isinstance(origin,dict) and origin.get('kind')=='human')
                         assistant=None
-                    if type(message).__name__=='AssistantMessage' and not getattr(message,'parent_tool_use_id',None) and not foreign_interval:assistant=message
+                    if type(message).__name__=='AssistantMessage' and not getattr(message,'parent_tool_use_id',None) and not foreign_interval:
+                        assistant=message
+                        if self.on_event is not None:
+                            for block in getattr(message,'content',None) or []:
+                                btype=type(block).__name__
+                                if btype=='ToolUseBlock' or getattr(block,'type',None)=='tool_use':
+                                    tname=getattr(block,'name','') or ''
+                                    inp=getattr(block,'input',None)
+                                    detail=''
+                                    if isinstance(inp,dict):
+                                        detail=str(inp.get('file_path') or inp.get('path') or inp.get('command') or inp.get('pattern') or '')[:120]
+                                    self.on_event(op,{'kind':'tool_call','label':'正在调用工具','detail':(tname+(' '+detail if detail else '')).strip()})
+                                elif btype=='ThinkingBlock' or getattr(block,'type',None)=='thinking':
+                                    self.on_event(op,{'kind':'thinking','label':'正在思考推理','detail':str(getattr(block,'thinking','') or '')[:120]})
+                                elif btype=='TextBlock' or getattr(block,'type',None)=='text':
+                                    txt=str(getattr(block,'text','') or '')
+                                    if txt.strip():
+                                        self.on_event(op,{'kind':'streaming','label':'正在整理回复','preview':txt[-360:]})
                     if type(message).__name__=='ResultMessage' or getattr(message,'type',None)=='result':
                         origin=getattr(message,'origin',None)
                         if not (origin is None or isinstance(origin,dict) and origin.get('kind')=='human'):

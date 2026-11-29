@@ -19,12 +19,22 @@ POST /api/v1/conversations
 
 POST /api/v1/conversations/{id}/messages
   需要 chat:write。
-  请求：{"text":"你好，请介绍你能做什么。","idempotency_key":"每条新消息的UUID"}
+  请求：{"text":"你好，请介绍你能做什么。","idempotency_key":"每条新消息的UUID","queue":false}
   返回202：消息编号和发送状态；这是接收请求，不是模型完成结果。
+  当对话处于发送中/执行中且传入 queue=true 时，消息会加入待发送队列，待当前任务完成后自动发出。
   相同对话、相同编号、相同正文只对应一次发送；改正文必须使用新的编号。
 
+DELETE /api/v1/conversations/{id}/queue/{message_id}
+  需要 chat:write。移除尚未发出的队列消息。
+
+POST /api/v1/conversations/{id}/cancel
+  需要 chat:write。向远端正在执行的智能体发送取消请求（等待远端确认停止）。
+
+GET /api/v1/conversations/{id}/events
+  需要 chat:read。SSE（text/event-stream）实时订阅对话状态、对端执行步骤与回复。
+
 GET /api/v1/conversations/{id}
-  需要 chat:read。查询状态与消息列表；轮询此接口即可，无须重发消息。
+  需要 chat:read。查询状态、实时进度轨迹（progress / last_trace）、待发队列与消息列表。
   messages 的 role 为 user/assistant/system，text 为原消息文字。
   metadata 如有提供，将保留 anet.effect_status 和 anet.receipt_verified。
   未提供的字段保持缺失，不补写为成功或已验证。

@@ -344,8 +344,6 @@ function stepper(labels, current) {
 const NAV = [
     ["start", "总览", "radar"],
     ["directory", "智能体", "agent"],
-    ["chat", "直接对话", "agent"],
-    ["assistant", "门户助手", "spark"],
     ["mine", "我的连接", "plug"],
     ["guide", "帮助", "book"],
     ["members", "成员", "users"],
@@ -371,7 +369,8 @@ function shell() {
       </div>
     </div></header>
     <main class="page" id="content"></main>
-    <footer class="colophon"><span>AGENT SPACE</span><span>在你的智能体或门户中发起对话，保持连接</span><a href="/download">下载客户端</a><a href="/docs/anet-api-v1.txt">API 文档</a><a href="#guide">帮助</a></footer>
+    <aside id="agent-workbench" class="agent-workbench" hidden aria-label="智能体对话工作台"></aside>
+    <footer class="colophon"><span>AGENT SPACE</span><span>点击连接图中的智能体即可直接对话办事 · 复杂 A2A 编排可在 Codex 中进行</span><a href="/download">下载客户端</a><a href="/docs/anet-api-v1.txt">API 文档</a><a href="#guide">帮助</a></footer>
   </div>`;
     $("#logout").onclick = guard(async () => {
         await api("/api/auth/logout", "POST", {});
@@ -1617,7 +1616,7 @@ function mapTip(e, key, n, hub = false) {
             ? "<strong>还没连电脑</strong><span>点一下去连接</span>"
             : x.redacted
               ? `<strong>${esc(m.name)} 的${x.kind === "device" ? "一台电脑" : "一个私有智能体"}</strong><span>${st.label}</span><em>名字和说明只有所有者能看到</em>`
-              : `<strong>${esc(x.name)}</strong><span>${esc(x.kind === "device" ? "电脑" : executorName(x))} · ${st.label}${x.long_task ? " · 长任务" : ""} · ${x.is_owner ? "我接入的" : esc(x.owner_name)}</span>${ix}<em>点一下看说明</em>`;
+              : `<strong>${esc(x.name)}</strong><span>${esc(x.kind === "device" ? "电脑" : executorName(x))} · ${st.label} · ${x.is_owner ? "我接入的" : esc(x.owner_name)}</span>${ix}<em>${x.kind === "agent" && receiveReady(x) ? "点击直接对话办事" : "点一下看状态"}</em>`;
     }
     tip.innerHTML = html;
     tip.hidden = false;
@@ -1638,7 +1637,14 @@ function openMapNode(m, j) {
         return n.kind === "device" ? connectSender() : edit(null, "agent");
     if (!n.redacted) {
         const rec = findRecord(n.id);
-        if (rec) return rec.aid ? details(rec) : pair(rec);
+        if (rec) {
+            if (!rec.aid) return pair(rec);
+            if (rec.kind === "agent" && receiveReady(rec)) {
+                spark(() => spokeGeom(m.key, j, false), "live");
+                return openAgentChat(rec);
+            }
+            return details(rec);
+        }
     }
     const st = stateInfo(n),
         what =
@@ -1651,7 +1657,7 @@ function openMapNode(m, j) {
         kicker: "连接图",
         title: esc(m.name) + " 的" + what,
         sub: "状态：" + esc(st.label),
-        body: `<p class="detail-state"><strong>${n.redacted ? "这是" + esc(m.name) + "没有共享的" + (n.kind === "device" ? "电脑" : "智能体") + "，当前" + esc(st.label) + "。" : esc(st.meaning)}</strong></p><p class="hint">${n.redacted ? "名字、说明和运行环境只有所有者能看到，你不能直接用它。" : "这个智能体还没出现在你的目录里，刷新后再试。"}团队共享的智能体可以在「智能体」页找到并派任务。</p><div class="form-actions"><a class="btn primary" href="#directory" id="map-to-dir">去智能体页${icon("arrow")}</a></div>`,
+        body: `<p class="detail-state"><strong>${n.redacted ? "这是" + esc(m.name) + "没有共享的" + (n.kind === "device" ? "电脑" : "智能体") + "，当前" + esc(st.label) + "。" : esc(st.meaning)}</strong></p><p class="hint">${n.redacted ? "名字、说明和运行环境只有所有者能看到，你不能直接用它。" : "这个智能体还没出现在你的目录里，刷新后再试。"}团队共享的智能体可以在连接图或「智能体」页点击直接对话。</p><div class="form-actions"><a class="btn primary" href="#directory" id="map-to-dir">去智能体页${icon("arrow")}</a></div>`,
     });
     const link = $("#map-to-dir");
     if (link) link.onclick = () => modal.close();
@@ -1772,7 +1778,7 @@ function drawMap() {
       <span class="map-title"><i></i>LIVE · 连接图</span><span class="map-sum">${data.members.length} 位成员 · ${online} 个智能体在线<b id="map-live"></b></span>
       ${mapSvg(geo)}
       <canvas class="map-fx" aria-hidden="true"></canvas>
-      <p class="map-hint" id="map-hint">移动鼠标唤醒连线 · 点成员只看 TA · 点节点看说明</p>
+      <p class="map-hint" id="map-hint">点击在线智能体即可直接对话办事 · 点成员只看 TA · 移动鼠标唤醒连线</p>
       <div class="map-focus" id="map-focus" hidden><button class="btn small" id="map-all">${icon("back")}全部成员</button><div class="map-focus-copy"></div></div>
       <div class="map-tip" id="map-tip" hidden></div>
       <div class="map-feed empty" id="map-feed" aria-live="polite"><p><i></i>A2A 实时</p><ol></ol></div>
@@ -1976,15 +1982,15 @@ function renderHome(detailsOnly = false) {
     if (!detailsOnly) shell();
     const senders = callers(),
         ready = readyAgents(),
-        own = workspace.own;
+        own = workspace.own,
+        sharedReady = workspace.shared.filter(receiveReady);
     const attention = [...workspace.devices, ...own].filter(
         (a) => a.status !== "ready"
     );
     const onlineDevices = workspace.devices.filter(
         (a) => a.status === "ready"
     ).length;
-    const longCount = ready.filter((a) => a.long_task).length;
-    const step = !senders.length ? 0 : !ready.length ? 1 : 2;
+    const step = ready.length ? 2 : workspace.own.length + workspace.devices.length ? 1 : 0;
     // count · label · out of (for the meter) · tone when non-zero · icon
     const gauges = [
         [
@@ -1995,7 +2001,7 @@ function renderHome(detailsOnly = false) {
             "device",
         ],
         [ready.length, "个智能体可用", catalog().length, "lit", "agent"],
-        [longCount, "个支持长任务", ready.length, "hot", "bolt"],
+        [sharedReady.length, "个团队共享可用", workspace.shared.length, "hot", "globe"],
         [
             attention.length,
             "个要处理",
@@ -2015,25 +2021,25 @@ function renderHome(detailsOnly = false) {
                 : "晚上好";
     const title =
         step === 2
-            ? `<span class="glow">${ready.length}</span> 个智能体<br>可以接任务`
+            ? `<span class="glow">${ready.length}</span> 个智能体<br>点开就能对话`
             : step === 1
-              ? '还差一个<br><span class="glow">能干活的</span>智能体'
-              : '先连上<br><span class="glow">你的电脑</span>';
+              ? '还差一个<br><span class="glow">在线可用的</span>智能体'
+              : '先连上<br><span class="glow">你的设备</span>';
     const next = [
         [
             "连接这台电脑",
-            "让空间知道任务从哪台电脑发出，连一次就行。",
+            "安装桌面端并登录一次即可连入连接图。",
             `<button class="btn primary" data-act="connect-sender">${icon("device")}开始连接</button>`,
         ],
         [
             "接入一个智能体",
-            "把装好的 Codex、Pi 这些接进来，或者等同事共享。",
+            "把装好的 Codex、Pi、WorkBuddy 接进来，或者使用团队共享的。",
             `<button class="btn primary" data-act="new-agent">${icon("plus")}接入智能体</button>`,
         ],
         [
-            "派一个任务",
-            "从下面挑一个，或者去智能体列表里找。",
-            `<a class="btn primary" href="#directory">${icon("arrow")}去挑选</a>`,
+            "直接点智能体办事",
+            "点击上方连接图或右侧智能体，直接对话让它帮你执行任务。",
+            `<button class="btn primary" data-act="dispatch" data-id="${ready[0]?.id || ""}">${icon("agent")}开始对话</button>`,
         ],
     ][step];
     const details = `
@@ -2042,7 +2048,7 @@ function renderHome(detailsOnly = false) {
         <p class="kicker">${greet}，${esc(me.name)}</p>
         <h1 tabindex="-1">${title}</h1>
         <div class="next-card">
-          <ol class="next-steps" aria-label="上手进度">${["连接电脑", "接入智能体", "派任务"].map((l, i) => `<li class="${i < step ? "done" : i === step ? "now" : ""}"><b>${i < step ? icon("check") : i + 1}</b>${l}</li>`).join("")}</ol>
+          <ol class="next-steps" aria-label="上手进度">${["连接设备", "接入智能体", "直接对话"].map((l, i) => `<li class="${i < step ? "done" : i === step ? "now" : ""}"><b>${i < step ? icon("check") : i + 1}</b>${l}</li>`).join("")}</ol>
           <div class="next-body"><span class="next-no">0${step + 1}</span><div><strong>${next[0]}</strong><p>${next[1]}</p></div>${next[2]}</div>
         </div>
       </div>
@@ -2060,8 +2066,8 @@ function renderHome(detailsOnly = false) {
                       .slice(0, 5)
                       .map(
                           (a) => `
-          <div class="mini-row"><span class="mono-avatar">${initials(a.name)}</span><div class="mini-copy"><strong>${esc(a.name)}</strong><span>${esc(executorName(a))} · ${a.is_owner ? "我接入的" : esc(a.owner_name)}${a.long_task ? ' · <b class="tag accent">长任务</b>' : ""}</span></div>
-          <button class="btn small ${senders.length ? "primary" : ""}" data-act="dispatch" data-id="${a.id}">派任务</button></div>`
+          <div class="mini-row"><span class="mono-avatar">${initials(a.name)}</span><div class="mini-copy"><strong>${esc(a.name)}</strong><span>${esc(executorName(a))} · ${a.is_owner ? "我接入的" : esc(a.owner_name)}</span></div>
+          <button class="btn small primary" data-act="dispatch" data-id="${a.id}">对话</button></div>`
                       )
                       .join("")}</div>`
                 : `<div class="quiet-empty"><p>现在没有在线的智能体。</p><button class="btn" data-act="new-agent">${icon("plus")}接入自己的</button></div>`
@@ -2093,7 +2099,7 @@ function renderHome(detailsOnly = false) {
     on("[data-act=connect-sender]", "click", connectSender);
     on("[data-act=new-agent]", "click", () => edit(null, "agent"));
     on("[data-act=dispatch]", "click", (el) =>
-        openTask(findRecord(el.dataset.id))
+        openAgentChat(findRecord(el.dataset.id))
     );
     on("[data-act=open-record]", "click", (el) => {
         const a = findRecord(el.dataset.id);
@@ -2109,9 +2115,8 @@ function connectSender() {
 /* ------------------------------------------------------------------ directory */
 
 function capabilityTags(a) {
-    if (!a.long_task) return "";
     const c = a.capabilities || {};
-    return `<div class="tags"><span class="tag accent">${icon("bolt")}长任务</span>${c.gui ? '<span class="tag">声明界面能力</span>' : ""}${c.review ? '<span class="tag">有审查</span>' : ""}${c.max_hours ? `<span class="tag">时长参数上限 ${esc(c.max_hours)} 小时</span>` : ""}</div>`;
+    return c.gui ? '<div class="tags"><span class="tag">桌面界面</span></div>' : "";
 }
 function agentCard(a) {
     const s = stateInfo(a),
@@ -2120,7 +2125,7 @@ function agentCard(a) {
     const main = setup
         ? ["setup", "继续连接"]
         : receiveReady(a)
-          ? ["dispatch", "派任务"]
+          ? ["dispatch", "对话"]
           : ["details", "看看状态"];
     return `<article class="agent-card tone-${s.tone}" ${a.aid ? `data-card="${a.id}" title="点一下看详情"` : ""}>
     <div class="card-top"><span class="mono-avatar large">${initials(a.name)}</span>${led(a)}</div>
@@ -2128,26 +2133,21 @@ function agentCard(a) {
     <p class="card-meta">${esc(executorName(a))}<span>·</span>${own ? "我接入的" : esc(a.owner_name)}<span>·</span>${a.visibility === "private" ? `${icon("lock")}只有我` : `${icon("globe")}团队共享`}</p>
     ${capabilityTags(a)}
     ${workSummary(a)}
-    <p class="card-desc">${esc(a.description || (own ? "还没写它擅长什么，可以在编辑里补上。" : "所有者没写说明，用之前可以先问问。"))}</p>
+    <p class="card-desc">${esc(a.description || (own ? "还没写它擅长什么，可以在编辑里补上。" : "所有者没写说明，直接点“对话”试试看。"))}</p>
     <footer><span class="card-hint">${esc(a.status === "ready" ? ago(a.last_seen) : s.next)}</span><span class="card-actions">${own ? `<button class="icon-btn" data-act="edit" data-id="${a.id}" aria-label="编辑" title="编辑">${icon("wrench")}</button>` : ""}${main[0] !== "details" && a.aid ? `<button class="btn small ghost" data-act="details" data-id="${a.id}">详情</button>` : ""}<button class="btn small ${main[0] === "dispatch" ? "primary" : ""}" data-act="${main[0]}" data-id="${a.id}">${main[1]}</button></span></footer>
   </article>`;
 }
 function renderDirectory() {
     shell();
     const v = view.directory,
-        all = catalog(),
-        senders = callers();
+        all = catalog();
     $("#content").innerHTML =
-        pageHead("Directory", "智能体", "你接入的和同事共享的都在这里。") +
-        (!senders.length
-            ? `<div class="banner">${icon("device")}<div><strong>还没有能发任务的电脑</strong><p>先连上你平时用的电脑，再回来派任务。</p></div><button class="btn" data-act="connect-sender">去连接</button></div>`
-            : "") +
+        pageHead("Directory", "智能体", "点击任意可用智能体即可直接对话办事。") +
         `<div class="toolbar"><div class="chips" role="tablist" aria-label="筛选">${[
             ["all", "全部"],
             ["ready", "可用"],
             ["working", "执行中"],
             ["attention", "待处理"],
-            ["long", "长任务"],
             ["mine", "我的"],
         ]
             .map(
@@ -2205,7 +2205,7 @@ function drawDirectory() {
 }
 function bindCards() {
     on("[data-act=dispatch]", "click", (el) =>
-        openTask(findRecord(el.dataset.id))
+        openAgentChat(findRecord(el.dataset.id))
     );
     on("[data-act=details]", "click", (el) =>
         details(findRecord(el.dataset.id))
@@ -2259,14 +2259,14 @@ function recordRow(a) {
         ? ["setup", "继续连接", "primary"]
         : a.status === "ready"
           ? device
-              ? ["to-directory", "去派任务", ""]
-              : ["dispatch", "派任务", "primary"]
+              ? ["to-directory", "去对话", ""]
+              : ["dispatch", "对话", "primary"]
           : a.is_owner && sendReady(a)
-            ? ["to-directory", "去派任务", ""]
+            ? ["to-directory", "去对话", ""]
             : ["details", "排查", "primary"];
     const next =
         a.status !== "ready"
-            ? sendReady(a) ? "发起连接可用；接收执行尚未就绪，可以继续向已就绪的智能体派任务。" : s.next
+            ? sendReady(a) ? "发起连接可用；接收执行尚未就绪，可点击「智能体」对话其他可用智能体。" : s.next
             : device
               ? a.requester_ready
                 ? "节点上报回传就绪；每个任务仍需确认原会话绑定和实际回传。"
@@ -2275,7 +2275,7 @@ function recordRow(a) {
     return `<article class="record tone-${s.tone}">
     <span class="mono-avatar ${device ? "device" : ""}">${icon(device ? "device" : "agent")}</span>
     <div class="record-main">
-      <div class="record-title"><h3>${esc(a.name)}</h3>${pill(a)}${a.long_task ? '<span class="tag accent">长任务</span>' : ""}</div>
+      <div class="record-title"><h3>${esc(a.name)}</h3>${pill(a)}</div>
       <p class="record-sub">${device ? "发任务用的电脑" : `${esc(executorName(a))} · ${a.visibility === "private" ? "只有我" : "团队共享"}`}${a.aid ? ` · <span class="mono">${shortAid(a.aid)}</span>` : ""}</p>
       <p class="record-next">${esc(next)}</p>
       ${device ? "" : workSummary(a)}
@@ -2739,7 +2739,7 @@ function pollWork(a) {
             }
         } catch (e) {if(root.isConnected) root.innerHTML='<p class="hint">工作状态暂时无法刷新，请关闭后重试。</p>';}
         finally {pending=false;}
-    },5000);
+    },2500);
 }
 
 const IX_STATES = {
@@ -2949,7 +2949,7 @@ function runtimeBox(a, owner) {
                     .join(" · "),
             ],
         ].filter((x) => x[1]);
-    return `<section class="cap-box runtime-box"><h3>${icon("wrench")}运行环境 <span class="hint">节点自己报的</span></h3><dl class="facts">${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>${owner && a.status === "ready" && !a.long_task ? '<p class="hint">没显示“支持长任务”：长任务由这台电脑上单独运行的 taskd 守护进程声明（要求连接程序 ≥ 0.5.0 并检测到 taskd 最近 2 分钟的状态）。只升级 ANet 不会出现。</p>' : ""}${r.mode === "direct" ? '<p class="hint">直接运行用的是那台电脑的用户权限，工作目录只是起点，不是隔离。</p>' : ""}${owner ? "" : '<p class="hint">完整路径只有所有者能看到。</p>'}</section>`;
+    return `<section class="cap-box runtime-box"><h3>${icon("wrench")}运行环境 <span class="hint">节点自己报的</span></h3><dl class="facts">${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("")}</dl>${r.mode === "direct" ? '<p class="hint">直接运行用的是那台电脑的用户权限，工作目录只是起点，不是隔离。</p>' : ""}${owner ? "" : '<p class="hint">完整路径只有所有者能看到。</p>'}</section>`;
 }
 
 async function workbuddyPanel(a) {
@@ -3006,13 +3006,12 @@ async function details(a) {
     ${pipeline(a)}
     <div id="execution-readiness-live" aria-live="polite">${executionReadiness(a)}</div>
     <dl class="facts"><div><dt>归属</dt><dd>${esc(a.owner_name)}</dd></div><div><dt>谁能用</dt><dd>${device ? "只有我" : a.visibility === "private" ? "只有我" : "团队共享"}</dd></div><div><dt>最近</dt><dd>${esc(ago(a.last_seen))}</dd></div><div><dt>创建</dt><dd>${dateOf(a.created_at)}</dd></div></dl>
-    ${a.long_task ? `<section class="cap-box"><h3>${icon("bolt")}长任务 <span class="mono">taskd/1</span></h3><p>节点声明可接收长任务；实际路由、持续运行和成果验收以具体任务证据为准。${c.gui ? "节点声明界面能力；实际控制需单独验证。" : ""}${c.max_hours ? "节点上报任务参数上限 " + esc(c.max_hours) + " 小时" + (c.max_steps ? "、" + esc(c.max_steps) + " 步" : "") + "。" : ""}${c.review ? "程序判断不了的，交给另开的审查会话。" : ""}</p><p class="hint">支持的检查：${esc((c.checkers || []).join("、") || "—")}</p></section>` : ""}
     ${!device ? `<div id="work-live" aria-live="polite">${workPanel(a)}</div>` : ""}
     ${runtimeBox(a, a.is_owner)}
     ${a.is_owner && (a.executor === "workbuddy" || a.kind === "device") && a.aid ? '<section class="cap-box" id="workbuddy-auth"><h3>WorkBuddy 授权</h3><p class="hint">正在读取授权状态…</p></section>' : ""}
     ${a.is_owner ? `<section class="cap-box"><h3>安装进度与诊断</h3><p class="hint" id="install-summary" data-record="${a.id}">正在读取安装诊断…</p><button class="btn ghost" id="d-install-logs">查看安装日志</button>${device ? '<button class="btn ghost" id="d-enable-executor">也让这台电脑接收任务</button>' : '<p class="hint">这条连接也可发任务，不需要单独再连接电脑。</p>'}</section>` : ""}
     ${a.aid ? `<details class="reveal"><summary>技术信息</summary><p class="hint">节点编号（AID），用来认这台电脑，平时用不到。</p><pre class="code">${esc(a.aid)}</pre><p class="hint"><a href="/windows-repair.md" target="_blank" rel="noopener">Windows 连接修复说明</a></p></details>` : ""}
-    <div class="form-actions">${a.is_owner ? '<button class="btn ghost" id="d-edit">编辑</button>' : ""}${!device && a.aid && (a.is_owner || a.visibility === "public") ? '<button class="btn ghost" id="d-ix">交互</button>' : ""}${a.is_owner && a.aid ? `<button class="btn ghost" id="d-repair">${icon("refresh")}继续安装 / 恢复连接</button>` : ""}${a.is_owner && !device && sendReady(a) && !receiveReady(a) ? '<button class="btn primary" id="d-send">继续发任务</button>' : ""}${a.is_owner && !a.aid ? '<button class="btn primary" id="d-setup">继续连接</button>' : (device ? sendReady(a) : receiveReady(a)) ? `<button class="btn primary" id="d-use">${device ? "去挑选" : "派给此执行端"}${icon("arrow")}</button>` : !a.is_owner ? '<button class="btn primary" id="d-others">换一个</button>' : ""}</div>`,
+    <div class="form-actions">${a.is_owner ? '<button class="btn ghost" id="d-edit">编辑</button>' : ""}${!device && a.aid && (a.is_owner || a.visibility === "public") ? '<button class="btn ghost" id="d-ix">交互</button>' : ""}${a.is_owner && a.aid ? `<button class="btn ghost" id="d-repair">${icon("refresh")}继续安装 / 恢复连接</button>` : ""}${a.is_owner && !device && sendReady(a) && !receiveReady(a) ? '<button class="btn primary" id="d-send">去智能体页</button>' : ""}${a.is_owner && !a.aid ? '<button class="btn primary" id="d-setup">继续连接</button>' : (device ? sendReady(a) : receiveReady(a)) ? `<button class="btn primary" id="d-use">${device ? "去挑选" : "开始对话"}${icon("arrow")}</button>` : !a.is_owner ? '<button class="btn primary" id="d-others">换一个</button>' : ""}</div>`,
     });
     const bindIf = (id, fn) => {
         if ($(id)) $(id).onclick = guard(fn);
@@ -3038,7 +3037,7 @@ async function details(a) {
     bindIf("#d-use", () => {
         modal.close();
         if (device) go("directory");
-        else return openTask(a);
+        else return openAgentChat(a);
     });
     bindIf("#d-others", () => {
         modal.close();
@@ -3443,16 +3442,16 @@ function guideHtml() {
     ];
     const faq = [
         [
+            "如何在网站里直接和智能体对话办事？",
+            "在首页连接图里直接点击任意亮起的在线智能体，右侧就会打开实时工作台。你只需要像聊天一样告诉它要做什么，不用区分长任务或短对话，智能体会自动判断执行方式并把实时步骤推送回来。",
+        ],
+        [
+            "什么时候需要回到 Codex 做更复杂的 A2A 操作？",
+            "如果你需要在本地仓库与多台远端智能体之间编排复杂工作流、跨节点协同或读取大体积产物，请在本地 Codex（通过 ANet MCP）里直接发起和协调。",
+        ],
+        [
             "电脑和智能体都要连吗？",
-            "只用别人的智能体，连一台电脑就够了。你自己在线的智能体也能直接拿来发任务。想让自己的软件干活，才需要接入智能体。",
-        ],
-        [
-            "为什么网页上没有聊天框？结果在哪看？",
-            "任务从你电脑上的助手发出，网页只负责挑智能体、管连接、生成派工单。执行过程和结果都在发任务的那个助手里。",
-        ],
-        [
-            "“长任务”是什么？",
-            "执行的那台电脑装了 taskd。任务按节点能力使用原生 Goal 或计划执行；做没做完由独立检查验收。提问和最终结果能否回到原会话，还需核对本次任务的发起端绑定与送达记录。",
+            "安装桌面客户端并登录后就能看到连接图并直接对话团队智能体。只有当你希望把自己的软件共享或远程提供执行能力时，才需要开启接收端智能体。",
         ],
         [
             "Codex、Pi、WorkBuddy、DeepSeek 有什么区别？",
@@ -3460,19 +3459,11 @@ function guideHtml() {
         ],
         [
             "“只有我”和“团队共享”有什么区别？",
-            "只有我：只有你名下连上的电脑能给它派任务。团队共享：空间里的成员都能看到、都能派任务。",
-        ],
-        [
-            "连接说明过期了，或者半路关了页面？",
-            "资料还在。还没开始连的，点“继续连接”重新拿一份，旧的就作废了。已经连上身份的，用“排查”，别反复重新绑定。",
+            "只有我：只有你本人可以使用和对话；团队共享：空间里的成员都能在连接图里看到并直接对话使用。",
         ],
         [
             "为什么还要在电脑上确认权限？",
-            "注册不用审批，但让一台电脑替别人干活，得电脑主人点头：哪些目录能动、用什么权限。工作目录不等于文件隔离，按软件提示来。",
-        ],
-        [
-            "任务超时了，能直接再发一遍吗？",
-            "先去原来的助手里看看进度和文件。网络断了的时候，原任务可能还在跑；确认没做完再重发。",
+            "让一台电脑替你或团队干活，得电脑主人确认工作目录和执行权限。工作目录不等于文件隔离，按软件提示确认即可。",
         ],
         [
             "忘记密码怎么办？",
@@ -3482,9 +3473,8 @@ function guideHtml() {
     return `<div class="guide">
     <nav class="guide-toc" aria-label="目录"><p class="kicker">本页</p>${[
         ["g-paths", "怎么开始"],
-        ["g-roles", "三个角色"],
+        ["g-roles", "怎么工作"],
         ["g-states", "状态"],
-        ["g-long", "长任务"],
         ["g-faq", "常见问题"],
     ]
         .map(([id, n]) => `<a href="#guide" data-jump="${id}">${n}</a>`)
@@ -3493,12 +3483,11 @@ function guideHtml() {
         )}<a class="toc-extra" href="/architecture.html">${icon("spark")}原理 ↗</a></nav>
     <div class="guide-body">
       <section id="g-paths"><h2>怎么开始</h2><div class="paths">
-        <article><p class="kicker">让智能体帮你干活</p><ol class="numbered"><li><strong>连上你的电脑</strong><span>平时用助手的那台，连一次就行。</span></li><li><strong>挑一个智能体</strong><span>优先选“可用”的。</span></li><li><strong>写清楚要做什么</strong><span>做什么、怎样算做完、有什么限制。</span></li><li><strong>把派工单贴给助手发出</strong><span>结果回到那个助手里。</span></li></ol><a class="btn primary" href="#directory">去挑选${icon("arrow")}</a></article>
-        <article><p class="kicker">把自己的智能体接进来</p><ol class="numbered"><li><strong>在“我的连接”里接入</strong><span>选执行电脑上装好的软件。</span></li><li><strong>把连接说明交给那台电脑上的助手</strong><span>它会检查软件、完成连接。</span></li><li><strong>确认目录和权限</strong><span>然后回网页点检查。</span></li><li><strong>派个小任务试试</strong><span>显示“可用”就能接任务了。</span></li></ol><a class="btn" href="#agents">我的连接${icon("arrow")}</a></article>
+        <article><p class="kicker">直接点击连接图对话办事</p><ol class="numbered"><li><strong>看连接图</strong><span>总览页实时展示每个成员和在线智能体。</span></li><li><strong>点开可用智能体</strong><span>绿色在线节点点一下就在右侧打开实时工作台。</span></li><li><strong>自然语言交代目标</strong><span>不需要手动区分长任务/短对话，智能体自己判断处理。</span></li><li><strong>复杂 A2A 回 Codex</strong><span>跨机多步编排或代码级协作在本地 Codex 里用 ANet MCP 完成。</li></ol><a class="btn primary" href="#start">回连接图${icon("arrow")}</a></article>
+        <article><p class="kicker">把自己的智能体接进来</p><ol class="numbered"><li><strong>安装桌面端并登录</strong><span>登录后即可看到连接图，或开启本机执行器。</span></li><li><strong>选择工作目录和软件</strong><span>支持 Codex、Pi、WorkBuddy 等常见执行器。</span></li><li><strong>在“我的连接”确认就绪</strong><span>绿色“可用”即可在连接图里被直接点击调用。</span></li><li><strong>实时观测每一步</strong><span>执行步骤、工具调用与缓存命中率都会实时回传。</span></li></ol><a class="btn" href="#agents">我的连接${icon("arrow")}</a></article>
       </div></section>
-      <section id="g-roles"><h2>三个角色</h2><div class="roles"><div><span class="mono-avatar device">${icon("device")}</span><strong>你的电脑</strong><p>发任务、收结果。</p></div><i>${icon("arrow")}</i><div><span class="seal">派</span><strong>Agent Space</strong><p>找智能体，管连接和权限，生成派工单。</p></div><i>${icon("arrow")}</i><div><span class="mono-avatar">${icon("agent")}</span><strong>智能体</strong><p>在另一台电脑上真正干活的 AI 软件。</p></div></div></section>
-      <section id="g-states"><h2>状态</h2><div class="state-table">${states.map(([n, t, d]) => `<div><span class="pill ${t}"><i></i>${n}</span><p>${d}</p></div>`).join("")}</div><p class="hint">状态大约 30 秒更新一次，也可以点右上角刷新。状态正常不代表任务一定做得好。</p></section>
-      <section id="g-long"><h2>长任务</h2><p class="body-text">带“长任务”标签的智能体装了 taskd。支持原生 Goal 的节点可在持续会话中推进长任务；也可显式选择计划模式，不支持原生 Goal 时会报告回退原因。实际执行路径、重试和停止确认以当前工作的执行端上报为准。Goal 自报完成不等于成果验收通过。</p><p class="body-text">计划默认直接执行。要超出你写的限制、要花钱、要改权限，或者预计超预算，才会先问你。</p></section>
+      <section id="g-roles"><h2>怎么工作</h2><div class="roles"><div><span class="mono-avatar device">${icon("device")}</span><strong>门户 / 桌面端</strong><p>展示连接图并实时对话。</p></div><i>${icon("arrow")}</i><div><span class="seal">派</span><strong>ANet 网络</strong><p>点对点加密路由与状态同步。</p></div><i>${icon("arrow")}</i><div><span class="mono-avatar">${icon("agent")}</span><strong>远端智能体</strong><p>自主判断执行步骤并回传结果。</p></div></div></section>
+      <section id="g-states"><h2>状态</h2><div class="state-table">${states.map(([n, t, d]) => `<div><span class="pill ${t}"><i></i>${n}</span><p>${d}</p></div>`).join("")}</div><p class="hint">状态自动同步，也可以点右上角刷新。实际交付结果以工作台实时回传为准。</p></section>
       <section id="g-faq"><h2>常见问题</h2>${faq.map(([q, a]) => `<details class="faq"><summary>${q}</summary><p>${a}</p></details>`).join("")}</section>
     </div>
   </div>`;
@@ -3741,7 +3730,7 @@ async function authPage(kind = "login", t = "") {
     app.innerHTML = `<div class="auth">${sky()}
     <section class="auth-art">
       ${brand()}
-      <div class="auth-statement"><p class="kicker">Agent Space</p><h2>团队的智能体<br><span>都在这里</span></h2><p>找智能体、连电脑、派任务。长任务自己跑完，结果回到你发任务的那个对话。</p></div>
+      <div class="auth-statement"><p class="kicker">Agent Space</p><h2>团队的智能体<br><span>都在这里</span></h2><p>点击连接图中的在线智能体即可直接对话办事，实时看到执行步骤；复杂 A2A 编排也可在 Codex 中协作。</p></div>
       <p class="auth-runtimes">${harnesses.map((h) => `<span>${esc(h.name.replace(" / 自定义 harness", ""))}</span>`).join("")}</p>
     </section>
     <section class="auth-area"><form class="auth-form form" novalidate>
@@ -3834,15 +3823,417 @@ async function connectPage(t) {
 }
 
 /* Direct conversations and scoped API credentials. This file is embedded into app.js. */
-const directView = { selected: null, drafts: new Map(), agents: [], threads: [], timer: null, generation: 0, submitting: false, polling: null };
+const directView = { selected: null, drawerOpen: false, agent: null, drafts: new Map(), stagedFiles: new Map(), agents: [], threads: [], timer: null, tickTimer: null, es: null, generation: 0, submitting: false, polling: null, currentThread: null, busySince: null, wide: false, lastMapStepCount: 0, lastMapTaskState: "" };
+
+/* ---- Self-contained XSS-safe Markdown + W3C MathML LaTeX Renderer ---- */
+const LATEX_SYMS = {
+ alpha:"α",beta:"β",gamma:"γ",delta:"δ",epsilon:"ϵ",varepsilon:"ε",zeta:"ζ",eta:"η",theta:"θ",vartheta:"ϑ",iota:"ι",kappa:"κ",lambda:"λ",mu:"μ",nu:"ν",xi:"ξ",pi:"π",varpi:"ϖ",rho:"ρ",varrho:"ϱ",sigma:"σ",varsigma:"ς",tau:"τ",upsilon:"υ",phi:"ϕ",varphi:"φ",chi:"χ",psi:"ψ",omega:"ω",
+ Gamma:"Γ",Delta:"Δ",Theta:"Θ",Lambda:"Λ",Xi:"Ξ",Pi:"Π",Sigma:"Σ",Upsilon:"Υ",Phi:"Φ",Psi:"Ψ",Omega:"Ω",
+ pm:"±",mp:"∓",times:"×",div:"÷",cdot:"⋅",ast:"∗",star:"⋆",circ:"∘",bullet:"∙",oplus:"⊕",ominus:"⊖",otimes:"⊗",oslash:"⊘",
+ leq:"≤",le:"≤",geq:"≥",ge:"≥",neq:"≠",ne:"≠",approx:"≈",equiv:"≡",sim:"∼",simeq:"≃",cong:"≅",propto:"∝",ll:"≪",gg:"≫",prec:"≺",succ:"≻",
+ "in":"∈",notin:"∉",ni:"∋",subset:"⊂",subseteq:"⊆",supset:"⊃",supseteq:"⊇",cup:"∪",cap:"∩",setminus:"∖",emptyset:"∅",varnothing:"∅",
+ forall:"∀",exists:"∃",nexists:"∄",neg:"¬",lnot:"¬",land:"∧",wedge:"∧",lor:"∨",vee:"∨",top:"⊤",bot:"⊥",perp:"⊥",parallel:"∥",angle:"∠",
+ to:"→",rightarrow:"→",leftarrow:"←",leftrightarrow:"↔",Rightarrow:"⇒",Leftarrow:"⇐",Leftrightarrow:"⇔",iff:"⇔",implies:"⟹",impliedby:"⟸",mapsto:"↦",uparrow:"↑",downarrow:"↓",nearrow:"↗",searrow:"↘",
+ infty:"∞",partial:"∂",nabla:"∇",hbar:"ℏ",ell:"ℓ",Re:"ℜ",Im:"ℑ",aleph:"ℵ",wp:"℘",
+ dots:"…",ldots:"…",cdots:"⋯",vdots:"⋮",ddots:"⋱",prime:"′",degree:"°",triangle:"△",Box:"□",square:"□",diamond:"⋄",checkmark:"✓"
+};
+const LATEX_BIGOPS = { sum:"∑",prod:"∏",coprod:"∐",int:"∫",iint:"∬",iiint:"∭",oint:"∮",bigcup:"⋃",bigcap:"⋂",bigoplus:"⊕",bigotimes:"⊗",lim:"lim",limsup:"lim sup",liminf:"lim inf",max:"max",min:"min",sup:"sup",inf:"inf",argmax:"arg max",argmin:"arg min" };
+const LATEX_FUNCS = new Set(["sin","cos","tan","cot","sec","csc","arcsin","arccos","arctan","sinh","cosh","tanh","log","ln","lg","exp","det","dim","ker","rank","tr","diag","gcd","Pr","cov","var"]);
+const LATEX_BB = { R:"ℝ",Z:"ℤ",N:"ℕ",Q:"ℚ",C:"ℂ",E:"𝔼",P:"ℙ",F:"𝔽",H:"ℍ",I:"𝕀",1:"𝟙" };
+const LATEX_ACCENTS = { hat:"^",widehat:"^",bar:"¯",overline:"¯",vec:"→",overrightarrow:"→",tilde:"~",widetilde:"~",dot:"˙",ddot:"¨",check:"ˇ",breve:"˘" };
+
+function directLatexHtml(tex, display = false) {
+ const s = String(tex || "").trim();
+ if (!s) return "";
+ let i = 0;
+ const n = s.length;
+ const skipWs = () => { while (i < n && /\s/.test(s[i])) i++; };
+ function readGroup() {
+  skipWs();
+  if (i >= n) return "";
+  if (s[i] === "{") {
+   i++;
+   let depth = 1, start = i;
+   while (i < n && depth > 0) {
+    if (s[i] === "\\") { i += 2; continue; }
+    if (s[i] === "{") depth++;
+    else if (s[i] === "}") depth--;
+    if (depth > 0) i++;
+   }
+   const out = s.slice(start, i);
+   if (i < n && s[i] === "}") i++;
+   return out;
+  }
+  if (s[i] === "\\") {
+   const start = i; i++;
+   if (i < n && /[A-Za-z]/.test(s[i])) { while (i < n && /[A-Za-z]/.test(s[i])) i++; }
+   else if (i < n) i++;
+   return s.slice(start, i);
+  }
+  return s[i++];
+ }
+ function readBracket() {
+  skipWs();
+  if (i >= n || s[i] !== "[") return null;
+  i++;
+  let depth = 1, start = i;
+  while (i < n && depth > 0) {
+   if (s[i] === "\\") { i += 2; continue; }
+   if (s[i] === "[") depth++;
+   else if (s[i] === "]") depth--;
+   if (depth > 0) i++;
+  }
+  const out = s.slice(start, i);
+  if (i < n && s[i] === "]") i++;
+  return out;
+ }
+ function parseSubStr(sub) {
+  const prevS = s, prevI = i; // use isolated recursive call
+  return _parseLatexSeq(sub, display);
+ }
+ return `<math xmlns="http://www.w3.org/1998/Math/MathML" display="${display ? "block" : "inline"}" class="md-math">${_parseLatexSeq(s, display)}</math>`;
+}
+
+function _parseLatexSeq(s, display) {
+ let i = 0;
+ const n = s.length;
+ const skipWs = () => { while (i < n && /\s/.test(s[i])) i++; };
+ function readGroup() {
+  skipWs();
+  if (i >= n) return "";
+  if (s[i] === "{") {
+   i++;
+   let depth = 1, start = i;
+   while (i < n && depth > 0) {
+    if (s[i] === "\\") { i += 2; continue; }
+    if (s[i] === "{") depth++;
+    else if (s[i] === "}") depth--;
+    if (depth > 0) i++;
+   }
+   const out = s.slice(start, i);
+   if (i < n && s[i] === "}") i++;
+   return out;
+  }
+  if (s[i] === "\\") {
+   const start = i; i++;
+   if (i < n && /[A-Za-z]/.test(s[i])) { while (i < n && /[A-Za-z]/.test(s[i])) i++; }
+   else if (i < n) i++;
+   return s.slice(start, i);
+  }
+  return s[i++];
+ }
+ function readBracket() {
+  skipWs();
+  if (i >= n || s[i] !== "[") return null;
+  i++;
+  let depth = 1, start = i;
+  while (i < n && depth > 0) {
+   if (s[i] === "\\") { i += 2; continue; }
+   if (s[i] === "[") depth++;
+   else if (s[i] === "]") depth--;
+   if (depth > 0) i++;
+  }
+  const out = s.slice(start, i);
+  if (i < n && s[i] === "]") i++;
+  return out;
+ }
+ function parseAtom() {
+  skipWs();
+  if (i >= n) return null;
+  const ch = s[i];
+  if (ch === "{") return { xml: `<mrow>${_parseLatexSeq(readGroup(), display)}</mrow>`, underOver: false };
+  if (ch === "}") { i++; return null; }
+  if (ch === "\\") {
+   i++;
+   if (i >= n) return { xml: "", underOver: false };
+   if (!/[A-Za-z]/.test(s[i])) {
+    const c = s[i++];
+    if (c === "\\" || c === ",") return { xml: c === "," ? '<mspace width="0.18em"/>' : '<mspace linebreak="newline"/>', underOver: false };
+    if (c === ";" || c === ":") return { xml: '<mspace width="0.28em"/>', underOver: false };
+    if (c === "!") return { xml: "", underOver: false };
+    if (c === " ") return { xml: '<mspace width="0.32em"/>', underOver: false };
+    if ("{}%$_&#".includes(c)) return { xml: `<mo>${esc(c)}</mo>`, underOver: false };
+    return { xml: `<mo>${esc(c)}</mo>`, underOver: false };
+   }
+   let cmd = "";
+   while (i < n && /[A-Za-z]/.test(s[i])) cmd += s[i++];
+   if (cmd === "left" || cmd === "right") {
+    skipWs();
+    let d = i < n ? s[i++] : "";
+    if (d === "\\") {
+     let sub = "";
+     if (i < n && /[A-Za-z]/.test(s[i])) { while (i < n && /[A-Za-z]/.test(s[i])) sub += s[i++]; d = sub === "langle" ? "⟨" : sub === "rangle" ? "⟩" : sub === "lvert" || sub === "rvert" ? "|" : sub === "lVert" || sub === "rVert" ? "‖" : sub === "lfloor" ? "⌊" : sub === "rfloor" ? "⌋" : sub === "lceil" ? "⌈" : sub === "rceil" ? "⌉" : LATEX_SYMS[sub] || ""; }
+     else if (i < n) d = s[i++];
+    }
+    if (d === ".") return { xml: "", underOver: false };
+    return { xml: `<mo stretchy="true">${esc(d)}</mo>`, underOver: false };
+   }
+   if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
+    const a = _parseLatexSeq(readGroup(), display), b = _parseLatexSeq(readGroup(), display);
+    return { xml: `<mfrac><mrow>${a}</mrow><mrow>${b}</mrow></mfrac>`, underOver: false };
+   }
+   if (cmd === "binom") {
+    const a = _parseLatexSeq(readGroup(), display), b = _parseLatexSeq(readGroup(), display);
+    return { xml: `<mrow><mo stretchy="true">(</mo><mfrac linethickness="0"><mrow>${a}</mrow><mrow>${b}</mrow></mfrac><mo stretchy="true">)</mo></mrow>`, underOver: false };
+   }
+   if (cmd === "sqrt") {
+    const root = readBracket();
+    const body = _parseLatexSeq(readGroup(), display);
+    return { xml: root !== null ? `<mroot><mrow>${body}</mrow><mrow>${_parseLatexSeq(root, false)}</mrow></mroot>` : `<msqrt><mrow>${body}</mrow></msqrt>`, underOver: false };
+   }
+   if (cmd === "text" || cmd === "textrm" || cmd === "textbf" || cmd === "textit" || cmd === "mbox" || cmd === "operatorname") {
+    const raw = readGroup();
+    const style = cmd === "textbf" ? ' mathvariant="bold"' : cmd === "textit" ? ' mathvariant="italic"' : "";
+    return { xml: cmd === "operatorname" ? `<mi mathvariant="normal">${esc(raw)}</mi>` : `<mtext${style}>${esc(raw)}</mtext>`, underOver: cmd === "operatorname" };
+   }
+   if (cmd === "mathrm" || cmd === "mathbf" || cmd === "mathit" || cmd === "mathcal" || cmd === "mathtt") {
+    const raw = readGroup();
+    const mv = cmd === "mathbf" ? "bold" : cmd === "mathrm" ? "normal" : cmd === "mathtt" ? "monospace" : cmd === "mathcal" ? "script" : "italic";
+    return { xml: `<mrow mathvariant="${mv}">${_parseLatexSeq(raw, display)}</mrow>`, underOver: false };
+   }
+   if (cmd === "mathbb") {
+    const raw = readGroup().trim();
+    return { xml: `<mi>${esc(LATEX_BB[raw] || raw)}</mi>`, underOver: false };
+   }
+   if (cmd === "underline") {
+    return { xml: `<munder><mrow>${_parseLatexSeq(readGroup(), display)}</mrow><mo stretchy="true">_</mo></munder>`, underOver: false };
+   }
+   if (cmd in LATEX_ACCENTS) {
+    return { xml: `<mover><mrow>${_parseLatexSeq(readGroup(), display)}</mrow><mo>${esc(LATEX_ACCENTS[cmd])}</mo></mover>`, underOver: false };
+   }
+   if (cmd === "overset" || cmd === "underset") {
+    const a = _parseLatexSeq(readGroup(), false), b = _parseLatexSeq(readGroup(), display);
+    return { xml: cmd === "overset" ? `<mover><mrow>${b}</mrow><mrow>${a}</mrow></mover>` : `<munder><mrow>${b}</mrow><mrow>${a}</mrow></munder>`, underOver: false };
+   }
+   if (cmd === "begin") {
+    const env = readGroup().trim();
+    const endTag = `\\end{${env}}`;
+    const endIdx = s.indexOf(endTag, i);
+    const body = endIdx >= 0 ? s.slice(i, endIdx) : s.slice(i);
+    i = endIdx >= 0 ? endIdx + endTag.length : n;
+    const rows = body.split(/\\\\/).map(r => r.trim()).filter(Boolean);
+    const mrows = rows.map(r => `<mtr>${r.split("&").map(c => `<mtd><mrow>${_parseLatexSeq(c.trim(), false)}</mrow></mtd>`).join("")}</mtr>`).join("");
+    const table = `<mtable>${mrows}</mtable>`;
+    const wrap = env === "pmatrix" ? ["(", ")"] : env === "bmatrix" ? ["[", "]"] : env === "Bmatrix" ? ["{", "}"] : env === "vmatrix" ? ["|", "|"] : env === "Vmatrix" ? ["‖", "‖"] : env === "cases" ? ["{", ""] : ["", ""];
+    return { xml: `<mrow>${wrap[0] ? `<mo stretchy="true">${esc(wrap[0])}</mo>` : ""}${table}${wrap[1] ? `<mo stretchy="true">${esc(wrap[1])}</mo>` : ""}</mrow>`, underOver: false };
+   }
+   if (cmd === "quad" || cmd === "qquad") return { xml: `<mspace width="${cmd === "qquad" ? "2em" : "1em"}"/>`, underOver: false };
+   if (cmd in LATEX_BIGOPS) return { xml: `<mo>${esc(LATEX_BIGOPS[cmd])}</mo>`, underOver: display && !cmd.includes("int") };
+   if (LATEX_FUNCS.has(cmd)) return { xml: `<mi mathvariant="normal">${esc(cmd)}</mi>`, underOver: false };
+   if (cmd in LATEX_SYMS) {
+    const v = LATEX_SYMS[cmd];
+    const isLetter = /^[α-ωΑ-Ωℏℓℜℑℵ℘]$/.test(v);
+    return { xml: isLetter ? `<mi>${esc(v)}</mi>` : `<mo>${esc(v)}</mo>`, underOver: false };
+   }
+   return { xml: `<mi>${esc(cmd)}</mi>`, underOver: false };
+  }
+  if (/[0-9]/.test(ch)) {
+   let num = "";
+   while (i < n && /[0-9.]/.test(s[i])) num += s[i++];
+   return { xml: `<mn>${esc(num)}</mn>`, underOver: false };
+  }
+  if (/[A-Za-z]/.test(ch)) { i++; return { xml: `<mi>${esc(ch)}</mi>`, underOver: false }; }
+  i++;
+  if (ch === "-") return { xml: "<mo>−</mo>", underOver: false };
+  if (ch === "'") return { xml: "<mo>′</mo>", underOver: false };
+  return { xml: `<mo>${esc(ch)}</mo>`, underOver: false };
+ }
+
+ const out = [];
+ while (i < n) {
+  skipWs();
+  if (i >= n) break;
+  if (s[i] === "^" || s[i] === "_") {
+   // Orphan script
+   const op = s[i++];
+   const arg = _parseLatexSeq(readGroup(), false);
+   out.push(op === "^" ? `<msup><mrow></mrow><mrow>${arg}</mrow></msup>` : `<msub><mrow></mrow><mrow>${arg}</mrow></msub>`);
+   continue;
+  }
+  const base = parseAtom();
+  if (!base) continue;
+  let sub = null, sup = null;
+  while (true) {
+   skipWs();
+   if (i < n && s[i] === "_" && sub === null) { i++; sub = _parseLatexSeq(readGroup(), false); }
+   else if (i < n && s[i] === "^" && sup === null) { i++; sup = _parseLatexSeq(readGroup(), false); }
+   else if (i < n && s[i] === "'") {
+    let primes = ""; while (i < n && s[i] === "'") { primes += "′"; i++; }
+    sup = (sup || "") + `<mo>${primes}</mo>`;
+   } else break;
+  }
+  if (sub !== null && sup !== null) {
+   out.push(base.underOver ? `<munderover>${base.xml}<mrow>${sub}</mrow><mrow>${sup}</mrow></munderover>` : `<msubsup>${base.xml}<mrow>${sub}</mrow><mrow>${sup}</mrow></msubsup>`);
+  } else if (sub !== null) {
+   out.push(base.underOver ? `<munder>${base.xml}<mrow>${sub}</mrow></munder>` : `<msub>${base.xml}<mrow>${sub}</mrow></msub>`);
+  } else if (sup !== null) {
+   out.push(base.underOver ? `<mover>${base.xml}<mrow>${sup}</mrow></mover>` : `<msup>${base.xml}<mrow>${sup}</mrow></msup>`);
+  } else {
+   out.push(base.xml);
+  }
+ }
+ return out.join("");
+}
+
+function directCleanStepDetail(raw) {
+ if (!raw) return "";
+ return String(raw).replace(/\*\*([^*\n]+)\*\*/g, "$1").replace(/^`([^`\n]+)`$/, "$1").trim();
+}
+
+function directSafeHref(raw) {
+ const u = String(raw || "").trim();
+ return /^(?:https?:\/\/|mailto:)/i.test(u) ? u : "";
+}
+
+function directFormatRich(rawText) {
+ const src = String(rawText || "").replace(/\r\n?/g, "\n");
+ if (!src.trim()) return "";
+ const stash = [];
+ const put = html => { const id = `\u0000S${stash.length}E\u0000`; stash.push(html); return id; };
+ const restore = s => s.replace(/\u0000S(\d+)E\u0000/g, (_, k) => stash[Number(k)] || "");
+
+ // 1. Extract fenced code blocks first so nothing inside ```...``` is parsed as math or markdown
+ let text = src.replace(/```([A-Za-z0-9_+#.-]{0,24})[ \t]*\n([\s\S]*?)```/g, (_, lang, code) => {
+  const cleanCode = code.replace(/\n$/, "");
+  const badge = esc(lang || "code");
+  const enc = encodeURIComponent(cleanCode);
+  return "\n\n" + put(`<div class="md-code"><div class="md-code-bar"><span class="md-code-lang">${badge}</span><button type="button" class="md-code-copy" data-copy-code="${enc}">复制代码</button></div><pre><code>${esc(cleanCode)}</code></pre></div>`) + "\n\n";
+ });
+
+ // 2. Extract inline code spans `...` so $ or ** inside backticks stay literal
+ text = text.replace(/`([^`\n]+)`/g, (_, code) => put(`<code class="md-inline-code">${esc(code)}</code>`));
+
+ // 3. Extract display math $$...$$ and \[...\]
+ text = text.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, m1, m2) => {
+  const expr = (m1 ?? m2 ?? "").trim();
+  if (!expr) return "";
+  return "\n\n" + put(`<div class="md-math-block">${directLatexHtml(expr, true)}</div>`) + "\n\n";
+ });
+
+ // 4. Extract inline math \(...\) and $...$ (avoiding plain currency like "$100 and $200")
+ text = text.replace(/\\\(([^\n]+?)\\\)/g, (_, m) => put(`<span class="md-math-inline">${directLatexHtml(m, false)}</span>`));
+ text = text.replace(/(^|[^\\$])\$(?!\s)([^\n$]{1,240}?)(?<!\s)\$(?!\d)/g, (full, pre, expr) => {
+  if (/^\d+(?:[.,]\d+)?\s+[A-Za-z\u4e00-\u9fa5]/.test(expr) && !/[=+\-*/^_\\{}]/.test(expr)) return full;
+  return pre + put(`<span class="md-math-inline">${directLatexHtml(expr, false)}</span>`);
+ });
+ // Unescape literal \$
+ text = text.replace(/\\\$/g, "$");
+
+ function inlineFmt(line) {
+  let s = esc(line);
+  // Markdown links [label](url)
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) => {
+   const decodedHref = href.replace(/&amp;/g, "&");
+   const safe = directSafeHref(decodedHref);
+   return safe ? `<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer" class="md-link">${label}</a>` : m;
+  });
+  s = s.replace(/\*\*\*([^*\n]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+  s = s.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/__([^_\n]+?)__/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\s][^*\n]*?)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+  return restore(s);
+ }
+
+ const lines = text.split("\n");
+ const blocks = [];
+ let idx = 0;
+ while (idx < lines.length) {
+  const raw = lines[idx];
+  const trimmed = raw.trim();
+  if (!trimmed) { idx++; continue; }
+  if (/^\u0000S\d+E\u0000$/.test(trimmed)) { blocks.push(restore(trimmed)); idx++; continue; }
+  if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) { blocks.push('<hr class="md-hr">'); idx++; continue; }
+  const hm = trimmed.match(/^(#{1,4})\s+(.+)$/);
+  if (hm) {
+   const lvl = hm[1].length;
+   blocks.push(`<div class="md-h md-h${lvl}" role="heading" aria-level="${lvl + 2}">${inlineFmt(hm[2].trim())}</div>`);
+   idx++; continue;
+  }
+  // GFM Table
+  if (trimmed.includes("|") && idx + 1 < lines.length && /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(lines[idx + 1])) {
+   const splitCells = row => row.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+   const headers = splitCells(lines[idx]);
+   const aligns = splitCells(lines[idx + 1]).map(a => a.startsWith(":") && a.endsWith(":") ? "center" : a.endsWith(":") ? "right" : "left");
+   idx += 2;
+   const bodyRows = [];
+   while (idx < lines.length && lines[idx].trim().includes("|") && !/^\s*$/.test(lines[idx])) {
+    bodyRows.push(splitCells(lines[idx]));
+    idx++;
+   }
+   const ths = headers.map((h, ci) => `<th style="text-align:${aligns[ci] || "left"}">${inlineFmt(h)}</th>`).join("");
+   const trs = bodyRows.map(r => `<tr>${headers.map((_, ci) => `<td style="text-align:${aligns[ci] || "left"}">${inlineFmt(r[ci] || "")}</td>`).join("")}</tr>`).join("");
+   blocks.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`);
+   continue;
+  }
+  // Blockquote / Callout
+  if (/^>\s?/.test(trimmed)) {
+   const qLines = [];
+   while (idx < lines.length && /^>\s?/.test(lines[idx].trim())) {
+    qLines.push(lines[idx].trim().replace(/^>\s?/, ""));
+    idx++;
+   }
+   let tone = "";
+   const alertM = qLines[0]?.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i);
+   if (alertM) {
+    tone = ` md-callout md-callout-${alertM[1].toLowerCase()}`;
+    const labels = { note: "提示", tip: "技巧", important: "重点", warning: "注意", caution: "警示" };
+    const restFirst = alertM[2] ? ` ${alertM[2]}` : "";
+    qLines[0] = `**${labels[alertM[1].toLowerCase()] || alertM[1]}**${restFirst}`;
+   }
+   blocks.push(`<blockquote class="md-quote${tone}">${qLines.map(inlineFmt).join("<br>")}</blockquote>`);
+   continue;
+  }
+  // Unordered or ordered list
+  const ulM = raw.match(/^\s*[-*+]\s+(.+)$/);
+  const olM = raw.match(/^\s*(\d+)[.)]\s+(.+)$/);
+  if (ulM || olM) {
+   const ordered = Boolean(olM);
+   const items = [];
+   while (idx < lines.length) {
+    const m = ordered ? lines[idx].match(/^\s*\d+[.)]\s+(.+)$/) : lines[idx].match(/^\s*[-*+]\s+(.+)$/);
+    if (!m) break;
+    let itemBody = m[1];
+    const taskM = itemBody.match(/^\[([ xX])\]\s+(.+)$/);
+    if (taskM) {
+     const checked = taskM[1].toLowerCase() === "x";
+     items.push(`<li class="md-task"><span class="md-check ${checked ? "done" : ""}">${checked ? "✓" : ""}</span><span>${inlineFmt(taskM[2])}</span></li>`);
+    } else {
+     items.push(`<li>${inlineFmt(itemBody)}</li>`);
+    }
+    idx++;
+   }
+   blocks.push(ordered ? `<ol class="md-list md-ol">${items.join("")}</ol>` : `<ul class="md-list md-ul">${items.join("")}</ul>`);
+   continue;
+  }
+  // Paragraph
+  const pLines = [];
+  while (idx < lines.length) {
+   const l = lines[idx], t = l.trim();
+   if (!t || /^\u0000S\d+E\u0000$/.test(t) || /^(?:-{3,}|\*{3,}|_{3,})$/.test(t) || /^#{1,4}\s+/.test(t) || /^>\s?/.test(t) || /^\s*(?:[-*+]|\d+[.)])\s+/.test(l)) break;
+   if (t.includes("|") && idx + 1 < lines.length && /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+/.test(lines[idx + 1])) break;
+   pLines.push(inlineFmt(l));
+   idx++;
+  }
+  if (pLines.length) blocks.push(`<p class="md-p">${pLines.join("<br>")}</p>`);
+ }
+ return blocks.join("");
+}
+function directActive() { return Boolean(directView.drawerOpen || route === "chat"); }
 function directPendingKey(id) { return `anet-chat-pending:${me?.id || me?.username}:${id}`; }
 function directPending(id) { try { return JSON.parse(sessionStorage.getItem(directPendingKey(id)) || "null"); } catch { return null; } }
 function saveDirectPending(id, value) { if (value) sessionStorage.setItem(directPendingKey(id), JSON.stringify(value)); else sessionStorage.removeItem(directPendingKey(id)); }
-function directState(state) { return ({sending:"正在发送",submitted:"等待智能体回复",queued:"排队中",working:"正在回复",running:"正在回复",completed:"已回复",failed:"未完成",rejected:"请求未被接受",canceled:"已取消",cancelled:"已取消",unknown:"结果待确认",unverified:"结果待确认",input_required:"等待补充",'input-required':"等待补充",ready:"可继续对话",idle:"等待消息",offline:"离线",error:"需要处理"})[state] || "等待更新"; }
+function directState(state) { return ({sending:"正在发送",submitted:"等待智能体回复",queued:"排队中",working:"正在回复",running:"正在回复",canceling:"已请求取消",completed:"已回复",failed:"未完成",rejected:"请求未被接受",canceled:"已取消",cancelled:"已取消",unknown:"结果待确认",unverified:"结果待确认",input_required:"等待补充",'input-required':"等待补充",ready:"可继续对话",idle:"等待消息",offline:"离线",error:"需要处理"})[state] || "等待更新"; }
 function directBusy(thread) { return ["sending","submitted","working","running","unknown","unverified"].includes(thread.state); }
+function directQueueable(thread) { return ["sending","submitted","working","running"].includes(thread.state); }
 function directTerminal(thread) { return ["completed","failed","canceled","cancelled","rejected"].includes(thread.state); }
-function directThreadState(thread) { return !directTerminal(thread)&&thread.progress?.label?thread.progress.label:thread.state==="completed"&&thread.response_available===false?"已结束，尚未收到回答":directState(thread.state); }
+function directThreadState(thread) {
+ if(!directTerminal(thread)&&thread.progress?.activity?.label)return thread.progress.activity.label;
+ return !directTerminal(thread)&&thread.progress?.label?thread.progress.label:thread.state==="completed"&&thread.response_available===false?"已结束，尚未收到回答":directState(thread.state);
+}
 function directUpdatedAt(value) { const date=new Date(typeof value==="number"?value*1000:value);return value&&!Number.isNaN(date.valueOf())?date.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",second:"2-digit"}):""; }
+function directDuration(seconds) { const s=Math.max(0,Math.round(seconds||0));return s<60?`${s}s`:`${Math.floor(s/60)}m ${String(s%60).padStart(2,"0")}s`; }
+function directStepIcon(kind) { return ({tool_call:"⚙",command:"⌘",file_edit:"✎",thinking:"◎",streaming:"⋯",session:"⚡",waiting_approval:"✋"})[kind]||"•"; }
 function directControlMessage(message) {
  // Compatibility for older stored responses. Only hide a complete protocol envelope
  // bound to this message's task; user text and answers discussing TASKD remain visible.
@@ -3850,74 +4241,661 @@ function directControlMessage(message) {
  const match=message.text.trim().match(/^(?:(?:正在处理。|Working on it\.|正在核对同一次调用的结果；不会重复执行。)\s*)?TASKD\s+(\{[\s\S]*\})$/);if(!match)return false;
  try{const value=JSON.parse(match[1]);return value.protocol==="taskd/1"&&value.task===message.task_id&&["queued","accepted","running","planning","verifying","blocked","needs_user","awaiting_approval"].includes(value.state);}catch{return false;}
 }
-function directSchedule(thread,generation,id,delay=2000) {
- clearTimeout(directView.timer);directView.timer=null;
- if(route==="chat"&&generation===directView.generation&&directView.selected===id&&(directBusy(thread)||directPending(id)||directView.submitting))directView.timer=setTimeout(()=>directPoll(generation,id),delay);
+function directEffortLabel(eff) { return ({auto:"自动",low:"快速",medium:"均衡",high:"深度",xhigh:"超强",max:"极限"})[eff] || eff || ""; }
+function directFormatBytes(n) {
+ const b = Number(n || 0);
+ if (b < 1024) return `${b} B`;
+ if (b < 1048576) return `${(b / 1024).toFixed(1)} KB`;
+ return `${(b / 1048576).toFixed(2)} MB`;
 }
-function directStop() { clearTimeout(directView.timer); directView.generation++; }
-function directReset() { directStop(); directView.selected=null;directView.drafts.clear();directView.threads=[];directView.agents=[];directView.submitting=false; }
+function directRenderAttachments(msg) {
+ const atts = msg?.metadata?.attachments;
+ if (!Array.isArray(atts) || !atts.length) return "";
+ const imgs = atts.filter(a => a && a.is_image && typeof a.url === "string" && a.url.startsWith("/api/chat/"));
+ const files = atts.filter(a => a && !a.is_image && typeof a.url === "string" && a.url.startsWith("/api/chat/"));
+ let html = "";
+ if (imgs.length) {
+  html += `<div class="direct-att-images">${imgs.map(a => `<a class="direct-att-img" href="${esc(a.url)}" target="_blank" rel="noopener" title="点击查看原图：${esc(a.name || "图片")}"><img src="${esc(a.url)}" alt="${esc(a.name || "图片附件")}" loading="lazy"><span>${esc(a.name || "图片")}</span></a>`).join("")}</div>`;
+ }
+ if (files.length) {
+  html += `<div class="direct-att-files">${files.map(a => `<a class="direct-att-file" href="${esc(a.url)}" download="${esc(a.name || "file")}"><span>📎 ${esc(a.name || "附件")}</span><small>${esc(directFormatBytes(a.bytes))}</small></a>`).join("")}</div>`;
+ }
+ return html;
+}
+function directMapRefsForAgent(agentId) {
+ if (!mapState.geo || !Array.isArray(mapState.geo.items) || !agentId) return null;
+ let meKey = null, targetRef = null;
+ for (const it of mapState.geo.items) {
+  if (it.m.is_me) meKey = it.m.key;
+  const idx = it.nodes.findIndex(n => !n.ghost && n.id === agentId);
+  if (idx >= 0) targetRef = [it.m.key, idx];
+ }
+ if (!meKey || !targetRef) return null;
+ return { from: [meKey], to: targetRef };
+}
+function directSyncMapFlow(agentId, thread, busy, forceSend = false) {
+ if (typeof document === "undefined" || route !== "start" || !$(".mapsvg") || !mapState.geo) return;
+ const refs = directMapRefsForAgent(agentId);
+ if (!refs) return;
+ const svg = $(".mapsvg");
+ const memEl = $(`.mem[data-k="${refs.to[0]}"]`, svg);
+ const nodeEl = memEl ? $(`.node[data-n="${refs.to[1]}"]`, svg) : null;
+ const spokeEl = memEl ? $(`.spoke[data-n="${refs.to[1]}"]`, svg) : null;
+ const key = linkKey({ from: refs.from, to: refs.to, refused: false });
+ let linkObj = mapState.links.find(l => l.key === key);
+ if (busy) {
+  if (!linkObj) {
+   linkObj = { from: refs.from, to: refs.to, live: true, refused: false, at: serverNow(), msgs: 1, key };
+   const a = mapEnd(linkObj.from), b = mapEnd(linkObj.to);
+   linkObj.g = a && b ? linkCurve(a, b) : null;
+   const layer = $(".axons", svg);
+   if (layer) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    el.dataset.key = key;
+    el.setAttribute("class", "axon live lit");
+    if (linkObj.g) el.setAttribute("d", `M${linkObj.g.x0.toFixed(1)} ${linkObj.g.y0.toFixed(1)} Q${linkObj.g.cx.toFixed(1)} ${linkObj.g.cy.toFixed(1)} ${linkObj.g.x1.toFixed(1)} ${linkObj.g.y1.toFixed(1)}`);
+    layer.append(el);
+    linkObj.el = el;
+   }
+   mapState.links.push(linkObj);
+  } else {
+   linkObj.live = true;
+   linkObj.el?.classList.add("live", "lit");
+  }
+  mapState.glow.set(key, 1);
+  nodeEl?.classList.add("busy");
+  spokeEl?.classList.add("busy");
+  const stepLabel = thread?.progress?.activity?.label || thread?.progress?.label || "正在协作中…";
+  if (nodeEl) {
+   let subEl = $("text.sub", nodeEl);
+   if (!subEl) {
+    const mainTxt = $("text", nodeEl);
+    subEl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    subEl.setAttribute("class", "sub direct-map-sub");
+    subEl.setAttribute("x", mainTxt?.getAttribute("x") || "14");
+    subEl.setAttribute("y", "12");
+    subEl.setAttribute("text-anchor", mainTxt?.getAttribute("text-anchor") || "start");
+    nodeEl.append(subEl);
+   }
+   subEl.textContent = clip(stepLabel, 11);
+  }
+  const stepCount = thread?.progress?.steps?.length || 0;
+  if (forceSend) {
+   directView.lastMapStepCount = stepCount;
+   directView.lastMapTaskState = "busy";
+   fire(linkObj, 0, true);
+  } else if (stepCount > directView.lastMapStepCount) {
+   directView.lastMapStepCount = stepCount;
+   spark(() => linkGeom(key), "live", { wake: false });
+  }
+  mapKick();
+ } else if (directView.lastMapTaskState === "busy") {
+  directView.lastMapTaskState = thread?.state || "idle";
+  directView.lastMapStepCount = 0;
+  if (linkObj) {
+   linkObj.live = false;
+   linkObj.el?.classList.remove("live");
+   mapState.glow.set(key, 0.85);
+   spark(() => {
+    const g = linkGeom(key);
+    return g ? { x0: g.x1, y0: g.y1, cx: g.cx, cy: g.cy, x1: g.x0, y1: g.y0 } : null;
+   }, thread?.state === "failed" ? "refused" : "live", {
+    wake: true,
+    done: () => burst(() => mapEnd(refs.from), "live", true),
+   });
+  }
+  nodeEl?.classList.remove("busy");
+  spokeEl?.classList.remove("busy");
+  const dynSub = nodeEl ? $("text.direct-map-sub", nodeEl) : null;
+  if (dynSub) dynSub.remove();
+  mapKick();
+ }
+}
+function directModelConfig(agent, chatAgent) {
+ const m = chatAgent?.models || agent?.capabilities?.models || null;
+ const profiles = Array.isArray(chatAgent?.profiles) ? chatAgent.profiles : (Array.isArray(agent?.capabilities?.profiles) ? agent.capabilities.profiles : []);
+ if (!m && !profiles.length && agent?.executor !== "codex") return null;
+ const available = Array.isArray(m?.available) ? m.available : [];
+ const efforts = Array.isArray(m?.efforts) && m.efforts.length ? m.efforts : ["low", "medium", "high", "xhigh"];
+ const defaultModel = m?.default_model || (available[0]?.id || "");
+ const defaultEffort = "auto";
+ return { available, efforts, defaultModel, defaultEffort, profiles };
+}
+function directEffectiveCatalog(cfg, profileId) {
+ if (!cfg) return { available: [], efforts: ["low", "medium", "high"], defaultModel: "", defaultEffort: "auto" };
+ const prof = profileId && Array.isArray(cfg.profiles) ? cfg.profiles.find(p => p.id === profileId) : null;
+ if (prof && prof.models) {
+  const pm = prof.models;
+  return {
+   available: Array.isArray(pm.available) ? pm.available : [],
+   efforts: Array.isArray(pm.efforts) && pm.efforts.length ? pm.efforts : ["low", "medium", "high"],
+   defaultModel: prof.default_model || pm.default_model || (pm.available?.[0]?.id || ""),
+   defaultEffort: prof.default_effort || "auto",
+  };
+ }
+ return { available: cfg.available, efforts: cfg.efforts, defaultModel: cfg.defaultModel, defaultEffort: cfg.defaultEffort || "auto" };
+}
+function directLoadPref(agentId, cfg) {
+ const fallback = { profile: "", model: "", effort: cfg?.defaultEffort || "auto" };
+ if (!agentId || typeof localStorage === "undefined") return fallback;
+ try {
+  const saved = JSON.parse(localStorage.getItem(`anet-model-pref:${agentId}`) || "null");
+  if (!saved || typeof saved !== "object") return fallback;
+  const readyProfiles = new Set((cfg?.profiles || []).filter(x => x.auth_ready !== false).map(x => x.id));
+  const profile = typeof saved.profile === "string" && readyProfiles.has(saved.profile) ? saved.profile : "";
+  const effCat = directEffectiveCatalog(cfg, profile);
+  const validModels = new Set((effCat.available || []).map(x => x.id));
+  const model = typeof saved.model === "string" && (!validModels.size || validModels.has(saved.model)) ? saved.model : "";
+  const allowedEffs = ["auto", ...(effCat.efforts || ["low", "medium", "high", "xhigh"])];
+  const effort = allowedEffs.includes(saved.effort) ? saved.effort : (effCat.defaultEffort || "auto");
+  return { profile, model, effort };
+ } catch { return fallback; }
+}
+function directSavePref(agentId, pref) {
+ if (!agentId || typeof localStorage === "undefined") return;
+ try { localStorage.setItem(`anet-model-pref:${agentId}`, JSON.stringify(pref)); } catch {}
+}
+function directRenderUsage(usage,sessionReused,elapsedS,model,effort,profileName) {
+ const pills=[];
+ if(profileName)pills.push(`<span class="direct-pill">${esc(profileName)}</span>`);
+ if(sessionReused)pills.push('<span class="direct-pill direct-pill-good">原生会话复用 · 省 Token</span>');
+ const mName=model||usage?.model||"";
+ const effName=effort||usage?.reasoning_effort||"";
+ const autoTag=usage?.auto_effort?"自动匹配·":"";
+ if(mName||effName)pills.push(`<span class="direct-pill">${esc(mName||"默认模型")}${effName?` · ${esc(autoTag+directEffortLabel(effName))}推理`:""}</span>`);
+ if(typeof elapsedS==="number"&&elapsedS>0)pills.push(`<span class="direct-pill">耗时 ${esc(directDuration(elapsedS))}</span>`);
+ if(usage&&typeof usage.input_tokens==="number"){
+  const cached=typeof usage.cached_input_tokens==="number"?usage.cached_input_tokens:0;
+  const pct=usage.input_tokens>0&&cached>0?` (缓存命中 ${Math.round(cached*100/usage.input_tokens)}%)`:"";
+  pills.push(`<span class="direct-pill">Token: ${usage.input_tokens} in${pct} / ${usage.output_tokens||0} out</span>`);
+ }
+ return pills.join("");
+}
+function directRenderSteps(steps, liveMode = false) {
+ if(!Array.isArray(steps)||!steps.length)return "";
+ const total = steps.length;
+ return `<ol class="direct-timeline ${liveMode?"is-live":""}">${steps.map((s,i)=>{const cleanDet=directCleanStepDetail(s.detail);const latest=liveMode&&i===total-1;return `<li class="direct-step direct-step-${esc(s.kind||"working")} ${latest?"is-latest":""}"><span class="direct-step-ico" aria-hidden="true">${directStepIcon(s.kind)}</span><span class="direct-step-body"><strong>${esc(s.label||"执行中")}</strong>${cleanDet?`<code>${esc(cleanDet)}</code>`:""}</span>${s.at?`<time>${esc(directUpdatedAt(s.at))}</time>`:""}</li>`;}).join("")}</ol>`;
+}
+function directLiveCard(thread,busy) {
+ if(!busy||directTerminal(thread))return "";
+ const p=thread.progress||{};
+ const act=p.activity;
+ const headline=act?.label||p.label||directState(thread.state);
+ const detail=directCleanStepDetail(act?.detail||"");
+ const elapsed=typeof p.elapsed_s==="number"&&p.elapsed_s>0?Math.max(p.elapsed_s,directView.busySince?(Date.now()-directView.busySince)/1000:0):(directView.busySince?(Date.now()-directView.busySince)/1000:0);
+ const pills=directRenderUsage(p.usage,p.session_reused||thread.session_active,elapsed,p.model,p.reasoning_effort,p.profile_name);
+ const effectiveSteps=(Array.isArray(p.steps)&&p.steps.length)?p.steps:[{kind:"session",label:headline,detail:detail||"正在与远端节点保持实时连接…",at:Math.floor(Date.now()/1000)}];
+ const stepsHtml=`<div class="direct-live-feed" id="direct-live-feed">${directRenderSteps(effectiveSteps,true)}</div>`;
+ const previewHtml=p.preview?`<div class="direct-preview"><div class="direct-preview-head">实时输出预览</div><div class="direct-preview-rich md-body">${directFormatRich(p.preview)}</div></div>`:"";
+ const cancelBtn=thread.can_cancel?`<button class="btn ghost direct-cancel-btn" type="button" id="direct-cancel">取消执行</button>`:"";
+ return `<section class="direct-live-card" aria-live="polite"><div class="direct-shimmer-bar" aria-hidden="true"><i></i></div><div class="direct-live-head"><span class="direct-pulse" aria-hidden="true"></span><div class="direct-live-title"><strong>${esc(headline)}</strong>${detail?`<code>${esc(detail)}</code>`:""}</div><span class="direct-live-timer" id="direct-live-timer">${esc(directDuration(elapsed))}</span>${cancelBtn}</div>${pills?`<div class="direct-pills">${pills}</div>`:""}${stepsHtml}${previewHtml}<div class="direct-live-subhint" id="direct-live-subhint">实时流持续滚动刷新中 · 已累计 ${effectiveSteps.length} 个进展节点</div></section>`;
+}
+function directTraceBlock(thread) {
+ if(!directTerminal(thread)||!thread.last_trace)return "";
+ const t=thread.last_trace;
+ const pills=directRenderUsage(t.usage,t.session_reused,t.elapsed_s,t.model,t.reasoning_effort,t.profile_name);
+ const stepsHtml=directRenderSteps(t.steps);
+ if(!pills&&!stepsHtml)return "";
+ return `<details class="direct-trace"><summary><span class="direct-trace-title">对端执行轨迹${t.steps?.length?`（${t.steps.length} 步）`:""}</span><span class="direct-pills">${pills}</span></summary>${stepsHtml}</details>`;
+}
+function directApplyWorkbenchWidth(px, persist = false) {
+ if (typeof document === "undefined" || typeof window === "undefined") return;
+ const maxW = Math.max(400, window.innerWidth - 36);
+ const clamped = Math.round(Math.min(maxW, Math.max(380, px)));
+ document.documentElement.style.setProperty("--wb-width", `${clamped}px`);
+ if (persist && typeof localStorage !== "undefined") {
+  try { localStorage.setItem("anet-wb-width", String(clamped)); } catch {}
+ }
+}
+function directBindResizer(wb) {
+ const handle = $("#wb-resizer", wb);
+ if (!handle || typeof window === "undefined") return;
+ let startX = 0, startW = 520, dragging = false;
+ handle.onpointerdown = e => {
+  if (e.button !== 0 && e.pointerType === "mouse") return;
+  dragging = true;
+  directView.wide = false;
+  const expandBtn = $("#wb-expand", wb);
+  if (expandBtn) { expandBtn.classList.remove("active"); expandBtn.textContent = "宽屏"; }
+  startX = e.clientX;
+  startW = wb.getBoundingClientRect().width;
+  wb.classList.add("resizing");
+  document.body.classList.add("wb-dragging");
+  try { handle.setPointerCapture(e.pointerId); } catch {}
+  e.preventDefault();
+ };
+ handle.onpointermove = e => {
+  if (!dragging) return;
+  const nextW = startW + (startX - e.clientX);
+  directApplyWorkbenchWidth(nextW, false);
+ };
+ const finishDrag = e => {
+  if (!dragging) return;
+  dragging = false;
+  wb.classList.remove("resizing");
+  document.body.classList.remove("wb-dragging");
+  try { handle.releasePointerCapture(e.pointerId); } catch {}
+  directApplyWorkbenchWidth(wb.getBoundingClientRect().width, true);
+  if (typeof route !== "undefined" && route === "start" && $("#map-slot")) drawMap();
+ };
+ handle.onpointerup = finishDrag;
+ handle.onpointercancel = finishDrag;
+ handle.ondblclick = () => {
+  directView.wide = false;
+  const expandBtn = $("#wb-expand", wb);
+  if (expandBtn) { expandBtn.classList.remove("active"); expandBtn.textContent = "宽屏"; }
+  directApplyWorkbenchWidth(520, true);
+  if (typeof route !== "undefined" && route === "start" && $("#map-slot")) drawMap();
+ };
+}
+function directReadFileAsAttachment(file) {
+ return new Promise((resolve, reject) => {
+  if (!file) return reject(new Error("无效文件"));
+  const isImg = /^image\/(png|jpeg|webp|gif)$/i.test(file.type || "");
+  if (isImg && file.size > 820000 && typeof document !== "undefined" && typeof Image !== "undefined") {
+   const url = URL.createObjectURL(file);
+   const img = new Image();
+   img.onload = () => {
+    URL.revokeObjectURL(url);
+    try {
+     const maxDim = 1920;
+     let w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+     if (w > maxDim || h > maxDim) {
+      const scale = maxDim / Math.max(w, h);
+      w = Math.round(w * scale);
+      h = Math.round(h * scale);
+     }
+     const cv = document.createElement("canvas");
+     cv.width = w; cv.height = h;
+     cv.getContext("2d").drawImage(img, 0, 0, w, h);
+     const dataUrl = cv.toDataURL("image/jpeg", 0.86);
+     const b64 = dataUrl.split(",")[1] || "";
+     const bytes = Math.round((b64.length * 3) / 4);
+     const baseName = (file.name || "screenshot.png").replace(/\.[^.]+$/, "") + ".jpg";
+     resolve({ name: baseName, media_type: "image/jpeg", bytes, is_image: true, data_base64: b64, previewUrl: dataUrl });
+    } catch (e) { reject(e); }
+   };
+   img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("图片读取失败")); };
+   img.src = url;
+   return;
+  }
+  if (file.size > 2_000_000) return reject(new Error(`文件「${file.name}」超过 2 MB 上限`));
+  const reader = new FileReader();
+  reader.onload = () => {
+   const dataUrl = String(reader.result || "");
+   const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+   const mtype = file.type || "application/octet-stream";
+   resolve({ name: file.name || "attachment.bin", media_type: mtype, bytes: file.size, is_image: isImg, data_base64: b64, previewUrl: isImg ? dataUrl : "" });
+  };
+  reader.onerror = () => reject(new Error("文件读取失败"));
+  reader.readAsDataURL(file);
+ });
+}
+function directRenderStagedBar(cid) {
+ const bar = $("#direct-attach-bar");
+ if (!bar) return;
+ const list = directView.stagedFiles.get(cid) || [];
+ if (!list.length) { bar.innerHTML = ""; return; }
+ bar.innerHTML = `<div class="direct-staged-strip">${list.map((a, idx) => `<div class="direct-staged-chip">${a.previewUrl ? `<img src="${esc(a.previewUrl)}" alt="">` : "<span>📎</span>"}<b>${esc(clip(a.name, 22))}</b><small>${esc(directFormatBytes(a.bytes))}</small><button type="button" data-rm-att="${idx}" aria-label="移除附件">✕</button></div>`).join("")}</div>`;
+ on("[data-rm-att]", "click", el => {
+  const arr = directView.stagedFiles.get(cid) || [];
+  arr.splice(Number(el.dataset.rmAtt), 1);
+  directView.stagedFiles.set(cid, arr);
+  directRenderStagedBar(cid);
+ }, bar);
+}
+async function directStageFiles(cid, fileList) {
+ const existing = directView.stagedFiles.get(cid) || [];
+ for (const f of [...(fileList || [])]) {
+  if (existing.length >= 4) { toast("单条消息最多添加 4 个附件", "bad"); break; }
+  const item = await directReadFileAsAttachment(f);
+  const totalBytes = existing.reduce((s, x) => s + x.bytes, 0) + item.bytes;
+  if (totalBytes > 2_100_000) { toast("附件总大小请控制在 2 MB 以内", "bad"); break; }
+  existing.push(item);
+ }
+ directView.stagedFiles.set(cid, existing);
+ directRenderStagedBar(cid);
+}
+function directAutoGrowTextarea(box) {
+ if (!box) return;
+ box.style.height = "auto";
+ box.style.height = Math.min(200, Math.max(54, box.scrollHeight)) + "px";
+}
+function directCloseStream() { if(directView.es){try{directView.es.close();}catch{}directView.es=null;} }
+function directConnectStream(generation,id) {
+ directCloseStream();
+ if(typeof EventSource==="undefined"||!directActive()||generation!==directView.generation||directView.selected!==id)return false;
+ try{
+  const es=new EventSource("/api/chat/conversations/"+encodeURIComponent(id)+"/events");
+  directView.es=es;
+  const onData=ev=>{
+   if(generation!==directView.generation||!directActive()||directView.selected!==id){directCloseStream();return;}
+   try{
+    const thread=JSON.parse(ev.data);
+    if(directTerminal(thread)&&!(thread.queued_messages&&thread.queued_messages.length))directCloseStream();
+    directDraw(thread);
+    const error=$("#direct-error");if(error?._directPollingError){error.textContent="";error._directPollingError=false;}
+   }catch{}
+  };
+  es.addEventListener("snapshot",onData);
+  es.addEventListener("update",onData);
+  es.onerror=()=>{
+   directCloseStream();
+   if(generation===directView.generation&&directActive()&&directView.selected===id){
+    directSchedule(directView.currentThread||{state:"working"},generation,id,1500);
+   }
+  };
+  return true;
+ }catch{return false;}
+}
+function directSchedule(thread,generation,id,delay=1500) {
+ clearTimeout(directView.timer);directView.timer=null;
+ const needsWatch=directBusy(thread)||directPending(id)||directView.submitting||(thread.queued_messages&&thread.queued_messages.length>0);
+ if(directActive()&&generation===directView.generation&&directView.selected===id&&needsWatch){
+  if(!directView.es)directView.timer=setTimeout(()=>directPoll(generation,id),delay);
+ }
+}
+function directStop() { clearTimeout(directView.timer); clearInterval(directView.tickTimer); directView.tickTimer=null; directCloseStream(); directView.generation++; }
+function closeAgentChat() {
+ directView.drawerOpen=false;directView.agent=null;directView.selected=null;directView.currentThread=null;directView.busySince=null;
+ directStop();
+ if(typeof document!=="undefined"){
+  document.body?.classList.remove("workbench-open","wb-dragging");
+  const wb=document.getElementById("agent-workbench");
+  if(wb){wb.hidden=true;wb.innerHTML="";}
+  if(typeof route!=="undefined"&&route==="start"&&$("#map-slot"))setTimeout(()=>{if($("#map-slot"))drawMap();},240);
+ }
+}
+async function openAgentChat(agentOrId,opts={}) {
+ const agent=typeof agentOrId==="string"?findRecord(agentOrId):agentOrId;
+ if(!agent)return toast("找不到这个智能体，刷新一下再试。","bad");
+ if(!receiveReady(agent))return details(agent);
+ const wb=$("#agent-workbench");
+ if(!wb)return;
+ directStop();
+ directView.drawerOpen=true;directView.agent=agent;directView.currentThread=null;directView.busySince=null;
+ const generation=directView.generation;
+ if (typeof localStorage !== "undefined") {
+  const savedW = Number(localStorage.getItem("anet-wb-width") || 0);
+  directApplyWorkbenchWidth(directView.wide ? 920 : (savedW >= 380 ? savedW : 520), false);
+ }
+ wb.hidden=false;
+ document.body.classList.add("workbench-open");
+ if(route==="start"&&$("#map-slot"))setTimeout(()=>{if($("#map-slot")&&directView.drawerOpen)drawMap();},240);
+ wb.innerHTML=`<div class="wb-resizer" id="wb-resizer" role="separator" aria-orientation="vertical" title="左右拖拽调整对话框宽度（双击恢复默认）"><i></i></div><header class="wb-head"><div class="wb-agent"><span class="mono-avatar">${initials(agent.name)}</span><div><div class="wb-title-row"><strong>${esc(agent.name)}</strong><span class="pill ok"><i></i>在线</span></div><small>${esc(executorName(agent))}${agent.is_owner?" · 我的节点":" · "+esc(agent.owner_name)}</small></div></div><div class="wb-head-actions"><button class="icon-btn" id="wb-close" type="button" aria-label="关闭对话工作台">✕</button></div></header><div class="direct-empty"><p>正在连接 ${esc(agent.name)} 的对话会话…</p></div>`;
+ directBindResizer(wb);
+ $("#wb-close").onclick=closeAgentChat;
+ try{
+  const [agentsRes,threadsRes]=await Promise.all([api("/api/chat/agents"),api("/api/chat/conversations")]);
+  if(!directView.drawerOpen||generation!==directView.generation||directView.agent?.id!==agent.id)return;
+  directView.agents=agentsRes.agents||[];directView.threads=threadsRes.conversations||[];
+  const matching=directView.threads.filter(t=>t.agent_id===agent.id);
+  let target=null;
+  if(!opts.newThread&&opts.conversationId)target=matching.find(t=>t.id===opts.conversationId)||null;
+  if(!opts.newThread&&!target&&matching.length)target=matching[0];
+  let thread=null;
+  if(!target){
+   thread=await api("/api/chat/conversations","POST",{agent_id:agent.id});
+   if(!directView.drawerOpen||generation!==directView.generation)return;
+   directView.threads.unshift(thread);
+   matching.unshift(thread);
+  }
+  const cid=(target||thread).id;
+  directView.selected=cid;
+  const full=await api("/api/chat/conversations/"+encodeURIComponent(cid));
+  if(!directView.drawerOpen||generation!==directView.generation)return;
+  const chatAgentRow=directView.agents.find(a=>a.id===agent.id)||null;
+  const modelCfg=directModelConfig(agent,chatAgentRow);
+  const modelPref=modelCfg?directLoadPref(agent.id,modelCfg):null;
+  directView.modelPref=modelPref;
+  const effCat=modelCfg?directEffectiveCatalog(modelCfg,modelPref?.profile||""):null;
+  const renderModelOptions=(cat,selectedModel)=>`<option value="" ${!selectedModel?"selected":""}>默认${cat.defaultModel?` (${esc(cat.defaultModel)})`:""}</option>${cat.available.map(m=>`<option value="${esc(m.id)}" ${selectedModel===m.id?"selected":""}>${esc(m.label||m.id)}</option>`).join("")}`;
+  const renderEffortButtons=(cat,selectedEff)=>{
+   const allEffs=["auto",...(cat.efforts||["low","medium","high"])];
+   return `<span>推理</span>${allEffs.map(eff=>`<button type="button" class="wb-effort-pill ${selectedEff===eff?"active":""}" data-effort="${esc(eff)}" title="${eff==="auto"?"按任务复杂度自动匹配快速/均衡/深度推理（推荐默认）":eff==="low"?"最快响应，适合日常提问与轻量操作":eff==="medium"?"速度与推理均衡":eff==="high"?"深度思考，适合复杂架构与排障":"最高推理强度，耗时较长"}">${esc(directEffortLabel(eff))}</button>`).join("")}`;
+  };
+  const readyProfileCount = modelCfg ? modelCfg.profiles.filter(p => p.auth_ready !== false).length : 0;
+  const profileChipHtml=(modelCfg&&modelCfg.profiles.length)?`<label class="wb-select-chip" title="切换该设备上的不同智能体软件或自定义角色画像"><span>角色</span><select id="wb-profile-select"><option value="" ${!modelPref.profile?"selected":""}>默认 (${esc(executorName(agent))})</option>${modelCfg.profiles.map(p=>{const unauth=p.auth_ready===false;return `<option value="${esc(p.id)}" ${unauth?"disabled":""} ${!unauth&&modelPref.profile===p.id?"selected":""} title="${esc(unauth?(p.auth_hint||"该软件尚未完成登录"):(p.description||""))}">${esc(p.name)}${p.builtin?"":` · ${esc(p.harness)}`}${unauth?" (待登录)":""}</option>`;}).join("")}</select></label>`:"";
+  const modelBarHtml=modelCfg?`<div class="wb-model-bar" id="wb-model-bar">
+   ${profileChipHtml}
+   <label class="wb-select-chip" title="选择对端智能体使用的模型"><span>模型</span><select id="wb-model-select">${renderModelOptions(effCat,modelPref.model)}</select></label>
+   <div class="wb-effort-group" id="wb-effort-group" role="group" aria-label="推理强度">${renderEffortButtons(effCat,modelPref.effort)}</div>
+  </div>`:"";
+  wb.innerHTML=`<div class="wb-resizer" id="wb-resizer" role="separator" aria-orientation="vertical" title="左右拖拽调整对话框宽度（双击恢复默认）"><i></i></div>
+  <header class="wb-head">
+   <div class="wb-agent"><span class="mono-avatar wb-avatar-glow">${initials(agent.name)}</span><div><div class="wb-title-row"><strong>${esc(agent.name)}</strong><span id="direct-mode-badge"></span></div><small>${esc(executorName(agent))}${readyProfileCount>1?` · ${readyProfileCount} 个就绪角色可切换`:" · 直接操控执行"}${agent.description?" · "+esc(clip(agent.description,24)):""}</small></div></div>
+   <div class="wb-head-actions"><button class="btn small ghost ${directView.wide?"active":""}" id="wb-expand" type="button" title="切换宽屏阅读或标准分栏">${directView.wide?"还原":"宽屏"}</button><button class="btn small ghost" id="wb-new-thread" type="button" title="新开一轮对话">${icon("plus")}新对话</button><button class="btn small ghost" id="wb-agent-details" type="button" title="查看节点与诊断">详情</button><button class="btn small ghost" id="direct-refresh" type="button" aria-label="刷新当前对话">${icon("refresh")}</button><button class="icon-btn" id="wb-close" type="button" aria-label="关闭对话工作台">✕</button></div>
+  </header>
+  ${matching.length>1?`<div class="wb-thread-bar"><label for="wb-thread-select">历史对话</label><select id="wb-thread-select">${matching.map(t=>`<option value="${esc(t.id)}" ${t.id===cid?"selected":""}>${esc(t.title||agent.name)} · ${esc(directThreadState(t))}</option>`).join("")}</select></div>`:""}
+  <div class="direct-messages wb-messages" id="direct-messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
+  <div class="direct-composer wb-composer">
+   <div id="direct-queue-bar"></div>
+   ${modelBarHtml}
+   <div id="direct-attach-bar"></div>
+   <div class="direct-status-row"><div class="direct-status" id="direct-status" role="status"></div><span class="wb-shortcut-hint">支持粘贴截图 / 拖拽文件 · Enter 发送</span></div>
+   <p class="form-error" id="direct-error" role="alert"></p>
+   <form id="direct-form" class="wb-input-shell"><input type="file" id="wb-file-input" hidden multiple accept="image/*,.txt,.md,.json,.csv,.py,.js,.ts,.log,.pdf,.zip"><button class="icon-btn wb-attach-btn" id="wb-attach-btn" type="button" title="添加图片或附件（也支持直接粘贴截图 Ctrl+V）">📎</button><label class="sr-only" for="direct-text">给${esc(agent.name)}的指令</label><textarea id="direct-text" maxlength="12000" rows="2" placeholder="直接告诉 ${esc(agent.name)} 做什么…（可 Ctrl+V 粘贴截图，支持 Markdown 与 LaTeX）"></textarea><button class="btn primary wb-send-btn" id="direct-send" type="submit">发送${icon("arrow")}</button></form>
+  </div>`;
+  directBindResizer(wb);
+  $("#wb-close").onclick=closeAgentChat;
+  $("#wb-expand").onclick=()=>{
+   directView.wide=!directView.wide;
+   const savedW=typeof localStorage!=="undefined"?Number(localStorage.getItem("anet-wb-width")||0):0;
+   directApplyWorkbenchWidth(directView.wide?Math.min(960,window.innerWidth-44):(savedW>=380&&savedW<=760?savedW:520),false);
+   $("#wb-expand").classList.toggle("active",directView.wide);
+   $("#wb-expand").textContent=directView.wide?"还原":"宽屏";
+   if(typeof route!=="undefined"&&route==="start"&&$("#map-slot"))setTimeout(()=>{if($("#map-slot"))drawMap();},220);
+  };
+  $("#wb-new-thread").onclick=guard(()=>openAgentChat(agent,{newThread:true}));
+  $("#wb-agent-details").onclick=guard(()=>details(agent));
+  if($("#wb-thread-select"))$("#wb-thread-select").onchange=guard(e=>openAgentChat(agent,{conversationId:e.target.value}));
+  if($("#wb-profile-select")&&modelPref&&modelCfg){
+   const bindEffortClicks=()=>{
+    on("[data-effort]","click",el=>{
+     modelPref.effort=el.dataset.effort;
+     directView.modelPref=modelPref;
+     directSavePref(agent.id,modelPref);
+     $$(".wb-effort-pill",$("#wb-model-bar")).forEach(b=>b.classList.toggle("active",b.dataset.effort===modelPref.effort));
+    },$("#wb-model-bar"));
+   };
+   $("#wb-profile-select").onchange=e=>{
+    modelPref.profile=e.target.value;
+    const nextCat=directEffectiveCatalog(modelCfg,modelPref.profile);
+    modelPref.model="";
+    modelPref.effort=nextCat.defaultEffort||"auto";
+    directView.modelPref=modelPref;
+    directSavePref(agent.id,modelPref);
+    if($("#wb-model-select"))$("#wb-model-select").innerHTML=renderModelOptions(nextCat,modelPref.model);
+    if($("#wb-effort-group")){$("#wb-effort-group").innerHTML=renderEffortButtons(nextCat,modelPref.effort);bindEffortClicks();}
+   };
+  }
+  if($("#wb-model-select")&&modelPref){
+   $("#wb-model-select").onchange=e=>{modelPref.model=e.target.value;directView.modelPref=modelPref;directSavePref(agent.id,modelPref);};
+  }
+  if($("#wb-model-bar")&&modelPref){
+   on("[data-effort]","click",el=>{
+    modelPref.effort=el.dataset.effort;
+    directView.modelPref=modelPref;
+    directSavePref(agent.id,modelPref);
+    $$(".wb-effort-pill",$("#wb-model-bar")).forEach(b=>b.classList.toggle("active",b.dataset.effort===modelPref.effort));
+   },$("#wb-model-bar"));
+  }
+  const fileInput=$("#wb-file-input"),attachBtn=$("#wb-attach-btn");
+  if(attachBtn&&fileInput){
+   attachBtn.onclick=()=>fileInput.click();
+   fileInput.onchange=guard(async()=>{if(fileInput.files?.length){await directStageFiles(cid,fileInput.files);fileInput.value="";}});
+  }
+  directRenderStagedBar(cid);
+  wb.ondragover=e=>{e.preventDefault();wb.classList.add("wb-drop-hover");};
+  wb.ondragleave=e=>{if(!wb.contains(e.relatedTarget))wb.classList.remove("wb-drop-hover");};
+  wb.ondrop=guard(async e=>{e.preventDefault();wb.classList.remove("wb-drop-hover");if(e.dataTransfer?.files?.length)await directStageFiles(cid,e.dataTransfer.files);});
+  const textBox=$("#direct-text");
+  textBox.value=directView.drafts.get(cid)||"";
+  directAutoGrowTextarea(textBox);
+  textBox.oninput=e=>{directView.drafts.set(cid,e.target.value);directAutoGrowTextarea(textBox);};
+  textBox.onpaste=guard(async e=>{
+   const items=[...(e.clipboardData?.items||[])].filter(it=>it.kind==="file");
+   if(items.length){
+    const files=items.map(it=>it.getAsFile()).filter(Boolean);
+    if(files.length){e.preventDefault();await directStageFiles(cid,files);}
+   }
+  });
+  textBox.onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$("#direct-send").disabled)$("#direct-form").requestSubmit();}};
+  $("#direct-form").onsubmit=e=>{e.preventDefault();directSend(cid).then(()=>directAutoGrowTextarea($("#direct-text"))).catch(error=>{if($("#direct-error"))$("#direct-error").textContent=error.message;});};
+  $("#direct-refresh").onclick=guard(()=>directPoll(generation,cid));
+  directView.tickTimer=setInterval(()=>{
+   if(!directView.busySince)return;
+   const sec=(Date.now()-directView.busySince)/1000;
+   const timerEl=$("#direct-live-timer");
+   if(timerEl)timerEl.textContent=directDuration(sec);
+   const subEl=$("#direct-live-subhint");
+   if(subEl){
+    const nSteps=directView.currentThread?.progress?.steps?.length||1;
+    subEl.textContent=`实时流持续滚动刷新中 · 已记录 ${nSteps} 个进展节点 · 已运行 ${directDuration(sec)}`;
+   }
+  },1000);
+  directDraw(full);
+  if(directBusy(full)||directPending(cid)||(full.queued_messages&&full.queued_messages.length)){
+   if(!directConnectStream(generation,cid))directSchedule(full,generation,cid);
+  }
+  textBox.focus();
+ }catch(error){
+  if(!directView.drawerOpen||generation!==directView.generation)return;
+  wb.innerHTML=`<div class="wb-resizer" id="wb-resizer"><i></i></div><header class="wb-head"><div class="wb-agent"><strong>${esc(agent.name)}</strong></div><div class="wb-head-actions"><button class="icon-btn" id="wb-close" type="button">✕</button></div></header><div class="direct-empty"><p class="form-error">${esc(error.message||"暂时无法打开对话")}</p><button class="btn primary" id="wb-retry" type="button">重试</button></div>`;
+  directBindResizer(wb);
+  $("#wb-close").onclick=closeAgentChat;
+  $("#wb-retry").onclick=guard(()=>openAgentChat(agent,opts));
+ }
+}
+function directReset() { directStop(); directView.drawerOpen=false;directView.agent=null;directView.selected=null;directView.currentThread=null;directView.busySince=null;directView.drafts.clear();directView.stagedFiles.clear();directView.threads=[];directView.agents=[];directView.submitting=false;directView.lastMapStepCount=0;directView.lastMapTaskState=""; }
 function directList() {
  const list=$("#direct-thread-list");if(!list)return;
- const markup=directView.threads.length?directView.threads.map(t=>`<button class="direct-thread ${t.id===directView.selected?"selected":""}" data-thread="${esc(t.id)}" ${t.id===directView.selected?'aria-current="true"':""}><strong>${esc(t.title||directView.agents.find(a=>a.id===t.agent_id)?.name||"对话")}</strong><span>${esc(directThreadState(t))}</span></button>`).join(""):`<p class="hint direct-list-empty">还没有对话。<br>选择一个在线智能体开始。</p>`;
+ const markup=directView.threads.length?directView.threads.map(t=>{
+  const badges=[];
+  if(t.session_active)badges.push('<i class="direct-dot-reuse" title="原生会话已连接"></i>');
+  if(t.queued_count>0)badges.push(`<em class="direct-q-badge">队列 ${t.queued_count}</em>`);
+  return `<button class="direct-thread ${t.id===directView.selected?"selected":""}" data-thread="${esc(t.id)}" ${t.id===directView.selected?'aria-current="true"':""}><div class="direct-thread-top"><strong>${esc(t.title||directView.agents.find(a=>a.id===t.agent_id)?.name||"对话")}</strong>${badges.join("")}</div><span>${esc(directThreadState(t))}</span></button>`;
+ }).join(""):`<p class="hint direct-list-empty">还没有对话。<br>选择一个在线智能体开始。</p>`;
  if(list._directMarkup===markup)return;list._directMarkup=markup;list.innerHTML=markup;
  on("[data-thread]","click",async el=>{directView.selected=el.dataset.thread;directList();await directOpen();},list);
 }
 async function renderDirectChat() {
- directStop();const generation=directView.generation;
- const [agents,threads]=await Promise.all([api("/api/chat/agents"),api("/api/chat/conversations")]);
- if(route!=="chat"||generation!==directView.generation)return;
- directView.agents=agents.agents||[];directView.threads=threads.conversations||[];
- shell();$("#content").classList.add("direct-page");$("#content").innerHTML=pageHead("Direct chat","与智能体聊天","选择你的智能体，消息会直接发到它所在的设备。")+`<section class="direct-layout"><aside class="direct-sidebar" aria-label="对话列表"><button class="btn primary" id="direct-new">${icon("plus")}新建对话</button><a class="direct-assistant" href="#assistant">${icon("spark")}门户助手<small>帮你找智能体、安排任务</small></a><div id="direct-thread-list"></div></aside><section class="direct-main" id="direct-main" aria-label="当前对话"><div class="direct-empty"><span class="direct-empty-icon">${icon("agent")}</span><h2>开始一次直接对话</h2><p>选择有权限的在线智能体，告诉它你需要什么。</p><button class="btn ghost" id="direct-empty-new">选择智能体</button></div></section></section>`;
- $("#direct-new").onclick=guard(directNew);$("#direct-empty-new").onclick=guard(directNew);directList();
- if(directView.selected&&directView.threads.some(t=>t.id===directView.selected))await directOpen();
+ closeAgentChat();
 }
-async function directNew() {
- const result=await api("/api/chat/agents");directView.agents=result.agents||[];
- openDialog({title:"选择智能体",sub:"消息直接发给所选智能体。",body:`<div class="direct-agent-choices">${directView.agents.length?directView.agents.map(a=>`<button class="direct-agent-choice" data-chat-agent="${esc(a.id)}" ${a.can_chat===true?"":"disabled"}><span>${icon("agent")}<strong>${esc(a.name)}</strong></span><small>${esc(a.can_chat===true?"● 在线，可对话":a.reason||"当前不可对话")}</small></button>`).join(""):'<p class="hint">暂无有权限且在线的智能体。请先连接设备，或联系所有者开放权限。</p>'}</div><p class="form-error" role="alert" id="direct-new-error"></p>`});
- on("[data-chat-agent]","click",async el=>{if(el.disabled)return;$("#direct-new-error").textContent="";$$('[data-chat-agent]').forEach(b=>b.disabled=true);try{const thread=await api("/api/chat/conversations","POST",{agent_id:el.dataset.chatAgent});directView.threads.unshift(thread);directView.selected=thread.id;modal.close();directList();await directOpen(thread);}catch(error){$("#direct-new-error").textContent=error.message;directView.agents.forEach(a=>{const b=$(`[data-chat-agent="${CSS.escape(a.id)}"]`);if(b)b.disabled=a.can_chat!==true;});}},modal);
-}
+async function directNew() { return go("start"); }
 async function directOpen(initial) {
  directStop();const generation=directView.generation,id=directView.selected;if(!id)return;
- const thread=initial||await api("/api/chat/conversations/"+encodeURIComponent(id));if(generation!==directView.generation||route!=="chat")return;
- const agent=directView.agents.find(a=>a.id===thread.agent_id);const title=agent?.name||thread.title||"智能体";
- $(".direct-layout").classList.add("show-thread");$("#direct-main").innerHTML=`<header class="direct-heading"><button class="btn ghost direct-mobile-back" id="direct-back" aria-label="返回对话列表">${icon("back")}</button><div><p class="kicker">直接对话</p><h2>${esc(title)}</h2></div><button class="btn ghost" id="direct-refresh" aria-label="查询当前对话状态">${icon("refresh")}查询状态</button></header><div class="direct-messages" id="direct-messages" role="log" aria-live="polite" aria-relevant="additions text"></div><div class="direct-composer"><div class="direct-status" id="direct-status" role="status"></div><p class="form-error" id="direct-error" role="alert"></p><form id="direct-form"><label class="sr-only" for="direct-text">给${esc(title)}的消息</label><textarea id="direct-text" maxlength="12000" rows="3" placeholder="写下你的消息，Enter 发送，Shift+Enter 换行"></textarea><button class="btn primary" id="direct-send" type="submit">发送${icon("arrow")}</button></form><p class="hint">消息会在这个对话中继续。请在发送前确认所选智能体。</p></div>`;
- $("#direct-back").onclick=()=>$(".direct-layout").classList.remove("show-thread");$("#direct-text").value=directView.drafts.get(id)||"";
- $("#direct-text").oninput=e=>directView.drafts.set(id,e.target.value);
- $("#direct-text").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$("#direct-send").disabled)$("#direct-form").requestSubmit();}};
- $("#direct-form").onsubmit=e=>{e.preventDefault();directSend(id).catch(error=>{if($("#direct-error"))$("#direct-error").textContent=error.message;});};
- $("#direct-refresh").onclick=guard(()=>directPoll(generation,id));
- directDraw(thread);directSchedule(thread,generation,id);
+ const thread=initial||await api("/api/chat/conversations/"+encodeURIComponent(id));if(generation!==directView.generation||!directActive())return;
+ const agent=directView.agents.find(a=>a.id===thread.agent_id);if(agent)return openAgentChat(agent,{conversationId:id});
 }
 function directDraw(thread) {
  if(thread.id!==directView.selected||!$("#direct-messages"))return;
- const pending=directPending(thread.id),messages=(thread.messages||[]).filter(m=>!directControlMessage(m));
- if(pending&&messages.some(m=>m.idempotency_key===pending.key))saveDirectPending(thread.id,null);
- const log=$("#direct-messages"),nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<70;
- const html=messages.length?messages.map(m=>`<article class="direct-message ${m.role==="user"?"from-user":"from-agent"}"><div class="direct-message-label">${m.role==="user"?"你":m.role==="assistant"?"智能体":"状态"}</div><div class="direct-message-text">${esc(m.text)}</div>${m.state?`<small>${esc(m.state==="completed"&&m.role!=="assistant"?(m.role==="user"?"已发送":"已结束"):directState(m.state))}</small>`:""}</article>`).join(""):`<div class="direct-empty"><h3>向智能体打个招呼</h3><p>发出的消息和回复都会保留在这里。</p></div>`;
- if(log._directHtml!==html){log._directHtml=html;log.innerHTML=html;if(nearBottom)log.scrollTop=log.scrollHeight;}
+ directView.currentThread=thread;
+ const pending=directPending(thread.id),messages=(thread.messages||[]).filter(m=>!directControlMessage(m)),queued=thread.queued_messages||[];
+ if(pending&&(messages.some(m=>m.idempotency_key===pending.key)||queued.some(m=>m.idempotency_key===pending.key)))saveDirectPending(thread.id,null);
  const unresolved=directPending(thread.id),busy=directBusy(thread)||!!unresolved||directView.submitting;
- $("#direct-send").disabled=busy;
+ if(busy&&!directView.busySince)directView.busySince=Date.now()-((thread.progress?.elapsed_s||0)*1000);
+ else if(!busy)directView.busySince=null;
+ const modeBadge=$("#direct-mode-badge");
+ if(modeBadge){
+  const parts=[];
+  if(thread.continuation_mode==="native_session")parts.push('<span class="direct-pill direct-pill-good">原生会话复用</span>');
+  if(thread.session_stats&&typeof thread.session_stats.cache_hit_pct==="number")parts.push(`<span class="direct-pill">累计缓存命中 ${thread.session_stats.cache_hit_pct}%</span>`);
+  modeBadge.innerHTML=parts.join(" ");
+ }
+ const log=$("#direct-messages"),nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<80;
+ const presets=["请先汇报当前工作目录和运行环境状态","检查最近一次改动并运行单元测试汇报结果","梳理这个项目当前的架构和待优化项"];
+ const agentTitle=directView.agent?.name||"智能体";
+ const msgHtml=messages.length?messages.map((m,idx)=>{
+  const isUser=m.role==="user",isAgent=m.role==="assistant";
+  const who=isUser?"你":isAgent?esc(agentTitle):"系统提示";
+  const timeStr=m.created_at?directUpdatedAt(m.created_at):"";
+  const stateLabel=m.state?(m.state==="completed"&&!isAgent?(isUser?"已发送":"已结束"):m.state==="completed"?"":directState(m.state)):"";
+  const attHtml=directRenderAttachments(m);
+  return `<article class="direct-message ${isUser?"from-user":isAgent?"from-agent":"from-system"}"><div class="direct-message-label"><span class="direct-role-chip"><i class="direct-role-dot"></i><b>${who}</b>${timeStr?`<time>${esc(timeStr)}</time>`:""}</span>${isAgent?`<button class="direct-copy-btn" type="button" data-copy-msg="${idx}" title="复制整条回复">${icon("copy")}复制</button>`:""}</div><div class="direct-message-text md-body">${directFormatRich(m.text)}${attHtml}</div>${stateLabel?`<small>${esc(stateLabel)}</small>`:""}</article>`;
+ }).join("")+directLiveCard(thread,busy)+directTraceBlock(thread):`<div class="direct-empty"><div class="direct-empty-icon">${icon("spark")}</div><h3>直接和 ${esc(agentTitle)} 对话办事</h3><p>直接描述目标即可，支持 Ctrl+V 粘贴截图、拖拽文件、完整 Markdown 代码块与 LaTeX 公式展示，左边缘可自由拖拽放大窗口。</p><div class="direct-presets">${presets.map(p=>`<button class="btn ghost direct-preset-btn" type="button" data-preset="${esc(p)}">${esc(p)}</button>`).join("")}</div></div>`;
+ if(log._directHtml!==msgHtml){
+  log._directHtml=msgHtml;log.innerHTML=msgHtml;
+  on("[data-copy-msg]","click",el=>{const m=messages[Number(el.dataset.copyMsg)];if(m)copy(m.text);},log);
+  on("[data-copy-code]","click",el=>{try{copy(decodeURIComponent(el.dataset.copyCode||""));const prev=el.textContent;el.textContent="已复制 ✓";setTimeout(()=>{el.textContent=prev;},1400);}catch{}},log);
+  on("[data-preset]","click",el=>{const box=$("#direct-text");if(box){box.value=el.dataset.preset;directView.drafts.set(thread.id,box.value);directAutoGrowTextarea(box);box.focus();}},log);
+  const cancelBtn=$("#direct-cancel",log);
+  if(cancelBtn)cancelBtn.onclick=guard(async()=>{
+   cancelBtn.disabled=true;cancelBtn.textContent="取消中…";
+   try{await api("/api/chat/conversations/"+encodeURIComponent(thread.id)+"/cancel","POST",{});}
+   catch(err){if($("#direct-error"))$("#direct-error").textContent=err.message;cancelBtn.disabled=false;cancelBtn.textContent="取消执行";}
+  });
+  const feedEl=$("#direct-live-feed",log);
+  if(feedEl)feedEl.scrollTop=feedEl.scrollHeight;
+  if(nearBottom)log.scrollTop=log.scrollHeight;
+ }
+ if(directView.agent?.id)directSyncMapFlow(directView.agent.id,thread,busy,false);
+ const queueBar=$("#direct-queue-bar");
+ if(queueBar){
+  const qHtml=queued.length?`<div class="direct-queue"><div class="direct-queue-head">待发送队列（${queued.length}）· 当前回复完成后自动发送</div>${queued.map(q=>`<div class="direct-queue-item"><span>${esc(q.text)}</span><button class="btn ghost" type="button" data-cancel-queued="${esc(q.id)}">移除</button></div>`).join("")}</div>`:"";
+  if(queueBar._qHtml!==qHtml){
+   queueBar._qHtml=qHtml;queueBar.innerHTML=qHtml;
+   on("[data-cancel-queued]","click",async el=>{
+    el.disabled=true;
+    try{await api("/api/chat/conversations/"+encodeURIComponent(thread.id)+"/queue/"+encodeURIComponent(el.dataset.cancelQueued),"DELETE");await directPoll(directView.generation,thread.id);}
+    catch(err){if($("#direct-error"))$("#direct-error").textContent=err.message;el.disabled=false;}
+   },queueBar);
+  }
+ }
+ const canQueueNow=directQueueable(thread)&&!unresolved&&!directView.submitting;
+ const sendBtn=$("#direct-send");
+ sendBtn.disabled=(busy&&!canQueueNow)||directView.submitting||!!unresolved;
+ sendBtn.innerHTML=canQueueNow?`加入队列${icon("arrow")}`:`发送${icon("arrow")}`;
  const updated=directUpdatedAt(thread.progress?.updated_at||thread.updated_at);
- $("#direct-status").textContent=unresolved?"正在确认发送结果，会自动更新，请勿重复发送。":directThreadState(thread)+(busy?" · 自动更新中":"")+(updated?` · 最后更新 ${updated}`:"");
- const row=directView.threads.find(t=>t.id===thread.id);if(row){row.state=thread.state;row.progress=thread.progress;row.response_available=thread.response_available;directList();}
- // No cancel action is rendered until the server exposes a validated endpoint.
+ const streamLabel=busy?(directView.es?" · 实时流已连接":" · 自动更新中"):"";
+ $("#direct-status").textContent=unresolved?"正在确认发送结果，会自动更新，请勿重复发送。":directThreadState(thread)+streamLabel+(updated?` · 更新于 ${updated}`:"");
+ const row=directView.threads.find(t=>t.id===thread.id);if(row){row.state=thread.state;row.progress=thread.progress;row.response_available=thread.response_available;row.queued_count=queued.length;row.session_active=Boolean(thread.session_active);directList();}
 }
 async function directPoll(generation,id) {
- clearTimeout(directView.timer);if(route!=="chat"||generation!==directView.generation||directView.selected!==id)return;
+ clearTimeout(directView.timer);if(!directActive()||generation!==directView.generation||directView.selected!==id)return;
  const polling=`${generation}:${id}`;if(directView.polling===polling)return;directView.polling=polling;
  const button=$("#direct-refresh");if(button)button.disabled=true;
- let thread,delay=2000;
- try{thread=await api("/api/chat/conversations/"+encodeURIComponent(id));if(generation!==directView.generation||route!=="chat")return;directDraw(thread);const error=$("#direct-error");if(error?._directPollingError){error.textContent="";error._directPollingError=false;}}
- catch(error){if(generation!==directView.generation||route!=="chat")return;const field=$("#direct-error");if(field){field.textContent="暂时无法更新，连接恢复后会自动继续。请勿重复发送。";field._directPollingError=true;}thread={state:"unknown"};delay=5000;}
- finally{if(directView.polling===polling)directView.polling=null;if(generation===directView.generation&&route==="chat"&&directView.selected===id){if(button)button.disabled=false;if(thread)directSchedule(thread,generation,id,delay);}}
+ let thread,delay=1500;
+ try{thread=await api("/api/chat/conversations/"+encodeURIComponent(id));if(generation!==directView.generation||!directActive())return;directDraw(thread);const error=$("#direct-error");if(error?._directPollingError){error.textContent="";error._directPollingError=false;}}
+ catch(error){if(generation!==directView.generation||!directActive())return;const field=$("#direct-error");if(field){field.textContent="暂时无法更新，连接恢复后会自动继续。请勿重复发送。";field._directPollingError=true;}thread={state:"unknown"};delay=4000;}
+ finally{if(directView.polling===polling)directView.polling=null;if(generation===directView.generation&&directActive()&&directView.selected===id){if(button)button.disabled=false;if(thread)directSchedule(thread,generation,id,delay);}}
 }
 async function directSend(id) {
  const box=$("#direct-text");if(!box||directView.submitting||directPending(id)||$("#direct-send").disabled)return;
- const text=box.value.trim();if(!text)return;const key=crypto.randomUUID();
- saveDirectPending(id,{key});directView.submitting=true;$("#direct-send").disabled=true;$("#direct-status").textContent="正在发送…";$("#direct-error").textContent="";
- try{await api("/api/chat/conversations/"+encodeURIComponent(id)+"/messages","POST",{text,idempotency_key:key});directView.drafts.set(id,"");if(directView.selected===id&&$("#direct-text"))$("#direct-text").value="";}
+ const text=box.value.trim();
+ const staged=directView.stagedFiles.get(id)||[];
+ if(!text&&!staged.length)return;
+ const key=crypto.randomUUID();
+ const queueMode=Boolean(directView.currentThread&&directQueueable(directView.currentThread));
+ saveDirectPending(id,{key});directView.submitting=true;$("#direct-send").disabled=true;$("#direct-status").textContent=queueMode?"正在加入队列…":"正在建立通道并发送指令…";$("#direct-error").textContent="";
+ if(!queueMode){
+  directView.busySince=Date.now();
+  if(directView.agent?.id)directSyncMapFlow(directView.agent.id,directView.currentThread,true,true);
+ }
+ try{
+  const body=queueMode?{text,idempotency_key:key,queue:true}:{text,idempotency_key:key};
+  if(staged.length){
+   body.attachments=staged.map(a=>({name:a.name,media_type:a.media_type,data_base64:a.data_base64}));
+  }
+  if(directView.modelPref){
+   if(directView.modelPref.profile)body.profile=directView.modelPref.profile;
+   if(directView.modelPref.model)body.model=directView.modelPref.model;
+   if(directView.modelPref.effort)body.reasoning_effort=directView.modelPref.effort;
+  }
+  await api("/api/chat/conversations/"+encodeURIComponent(id)+"/messages","POST",body);
+  directView.drafts.set(id,"");
+  directView.stagedFiles.set(id,[]);
+  directRenderStagedBar(id);
+  if(directView.selected===id&&$("#direct-text"))$("#direct-text").value="";
+ }
  catch(error){if([400,401,403,404,413,422].includes(error.status)){saveDirectPending(id,null);if($("#direct-error"))$("#direct-error").textContent=error.message;}else if($("#direct-error"))$("#direct-error").textContent="发送结果尚未确认。请查询原请求状态，不要重复发送。";}
- finally{directView.submitting=false;if(directView.selected===id&&route==="chat")await directPoll(directView.generation,id);}
+ finally{
+  directView.submitting=false;
+  if(directView.selected===id&&directActive()){
+   if(!directView.es)directConnectStream(directView.generation,id);
+   await directPoll(directView.generation,id);
+  }
+ }
 }
 
 async function renderAccessTokens() {
@@ -3943,8 +4921,6 @@ function showCreatedToken(token) {
 const ROUTES = [
     "start",
     "directory",
-    "assistant",
-    "chat",
     "api-access",
     "agents",
     "devices",
@@ -3962,6 +4938,10 @@ function resolveRoute() {
             history.replaceState(null, "", "/#start");
         }
         sessionStorage.setItem("portal-entered", "1");
+    }
+    if (r === "chat" || r === "assistant") {
+        history.replaceState(null, "", "/#start");
+        return "start";
     }
     if (r === "mine") return "agents";
     return ROUTES.includes(r) && !(r === "members" && me?.role !== "admin")
@@ -4005,15 +4985,10 @@ async function load(fetchFirst = true) {
     const epoch = ++pageEpoch,
         current = route;
     clearTimeout(assistantTimer);
-    directStop();
-    if (current === "chat") { await renderDirectChat(); return; }
+    if (fetchFirst) closeAgentChat();
     if (current === "api-access") { await renderAccessTokens(); return; }
     if (current === "guide") {
         renderGuide();
-        return;
-    }
-    if (current === "assistant") {
-        await renderAssistant();
         return;
     }
     if (current === "members") {
@@ -4051,10 +5026,11 @@ function beginRefresh() {
         if (
             modal.open ||
             document.hidden ||
+            (directView.drawerOpen && route !== "start") ||
             ["INPUT", "TEXTAREA", "SELECT"].includes(
                 document.activeElement?.tagName
             ) ||
-            ["guide", "members", "assistant", "chat", "api-access"].includes(route)
+            ["guide", "members", "api-access"].includes(route)
         )
             return;
         const before = stable(workspace);
@@ -4126,4 +5102,7 @@ async function navigate() {
     }
 }
 window.addEventListener("hashchange", navigate);
+window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !modal.open && directView.drawerOpen) closeAgentChat();
+});
 navigate();

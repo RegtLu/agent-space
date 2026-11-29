@@ -156,8 +156,18 @@ class SDKHarnessRunner:
                     operation.update(state='dispatch_unverified',reason_code=type(error).__name__)
                     store.save(operation)
                     return self._view(operation)
+            seen_progress = 0
             while self.clock() < deadline:
                 status = service.status(operation_id,refresh=True)
+                live_steps = status.get('live_progress') or []
+                if len(live_steps) > seen_progress:
+                    try:
+                        from taskd.activity import emit_step
+                        for entry in live_steps[seen_progress:]:
+                            emit_step(entry.get('kind','working'),entry.get('label',''),entry.get('detail',''),entry.get('preview'))
+                    except Exception:
+                        pass
+                    seen_progress = len(live_steps)
                 if owner_input is not None:owner_input.observe(service,operation)
                 native = status.get('operation') or {}
                 native_state = native.get('state')

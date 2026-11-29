@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-from pi_bridge import MAX_REPLY, parse_invocation, terminate_tree
+from pi_bridge import MAX_REPLY, parse_invocation, terminate_tree, _win_hidden
 
 
 def run_command(settings, work, prompt):
@@ -45,7 +45,7 @@ def run_command(settings, work, prompt):
         if not node.is_file():raise RuntimeError('Node 程序不存在，请重新配置。')
         env['PATH'] = str(node.parent) + os.pathsep + env.get('PATH', '')
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        proc = subprocess.Popen(argv, cwd=work, env=env, stdin=subprocess.PIPE, stdout=out, stderr=err, **_win_hidden())
         try:
             proc.communicate(prompt.encode('utf-8'), timeout=settings.get('timeout', 600))
         except subprocess.TimeoutExpired:

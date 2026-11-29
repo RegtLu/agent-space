@@ -31,10 +31,22 @@ def parse_invocation(argv):
     return p.parse_args(argv)
 
 
+def _win_hidden():
+    if sys.platform != 'win32':
+        return {}
+    opts = {'creationflags': 0x08000000}
+    if hasattr(subprocess, 'STARTUPINFO'):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= getattr(subprocess, 'STARTF_USESHOWWINDOW', 0x00000001)
+        si.wShowWindow = getattr(subprocess, 'SW_HIDE', 0)
+        opts['startupinfo'] = si
+    return opts
+
+
 def terminate_tree(proc):
     """Children share ANet's process group; an ANet cancellation also kills them."""
     if sys.platform == 'win32':
-        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True)
+        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'], capture_output=True, **_win_hidden())
         return
     children = [proc.pid]
     try:
@@ -70,7 +82,7 @@ def run_pi(settings, work_dir, conversation, instructions='', model=None):
         env['PI_CODING_AGENT_DIR'] = settings['pi_config_dir']
     # Spool output to private files instead of buffering arbitrary tool output in memory.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(argv, cwd=work_dir, env=env, stdin=subprocess.PIPE, stdout=out, stderr=err)
+        proc = subprocess.Popen(argv, cwd=work_dir, env=env, stdin=subprocess.PIPE, stdout=out, stderr=err, **_win_hidden())
         try:
             proc.communicate(prompt.encode('utf-8'), timeout=settings.get('timeout', 600))
         except subprocess.TimeoutExpired:

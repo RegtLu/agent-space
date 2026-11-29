@@ -15,9 +15,12 @@ DOWNLOAD_RESERVE_BYTES=64*1024*1024
 
 class DownloadSpaceRequired(OSError):pass
 
+def stage_filename(info):
+ return ('ANetCode-'+info['version']+'.zip') if info.get('artifact_kind')=='code_patch' else ('ANetSetup-'+info['version']+'.exe')
+
 def download_budget(data,info):
  """Only a partial pinned to the exact manifest reduces remaining bytes."""
- target=ordinary(data/'updates'/('ANetSetup-'+info['version']+'.exe'))
+ target=ordinary(data/'updates'/stage_filename(info))
  partial=ordinary(target.with_name(target.name+'.partial'));metadata=ordinary(target.with_name(target.name+'.partial.json'))
  n=0
  if target.exists():verify_stage(target,info);n=info['bytes']
@@ -54,21 +57,40 @@ def same_origin(url):
  p=urllib.parse.urlsplit(url);base=urllib.parse.urlsplit(ORIGIN)
  if (p.scheme,p.netloc)!=(base.scheme,base.netloc) or p.username or p.password or p.fragment or p.query:raise ValueError('update_origin_refused')
  return url
+def allowed_download_redirect(url):
+ p=urllib.parse.urlsplit(url);base=urllib.parse.urlsplit(ORIGIN)
+ if p.username or p.password or p.fragment:raise ValueError('update_origin_refused')
+ if (p.scheme,p.netloc)==(base.scheme,base.netloc):return url
+ if p.scheme=='https' and (p.netloc.endswith('.myqcloud.com') or p.netloc.endswith('.tencentcos.cn')):return url
+ raise ValueError('update_origin_refused')
 class FixedRedirect(urllib.request.HTTPRedirectHandler):
  def redirect_request(self,req,fp,code,msg,headers,newurl):
-  same_origin(newurl);return super().redirect_request(req,fp,code,msg,headers,newurl)
+  allowed_download_redirect(newurl);return super().redirect_request(req,fp,code,msg,headers,newurl)
 def network(url,offset=0,etag=None):
  same_origin(url)
  headers={'User-Agent':'ANetDesktop-Updater/1','Accept-Encoding':'identity'}
  if offset:headers['Range']='bytes='+str(offset)+'-'
  if offset and etag:headers['If-Range']=etag
  return urllib.request.build_opener(FixedRedirect()).open(urllib.request.Request(url,headers=headers),timeout=45)
-def manifest(data,current):
+def _can_apply_code_patch():
+ csc=Path(os.environ.get('WINDIR',r'C:\Windows'))/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+ setup_cs=Path(__file__).resolve().parent/'src/Setup.cs'
+ return csc.is_file() and setup_cs.is_file()
+def manifest(data,current,allow_patch=True):
  if data.get('schema')!='anet-desktop-release/1' or data.get('channel')!='preview':raise ValueError('update_channel_refused')
  if data.get('available') is False:return None
  v=data.get('version');key=version_key(v);ckey=version_key(current)
  if key<=ckey:return None
  if data.get('minimum_version') and ckey<version_key(data['minimum_version']):raise ValueError('minimum_version_not_met')
+ patch=data.get('patch')
+ if allow_patch and isinstance(patch,dict) and _can_apply_code_patch():
+  purl=urllib.parse.urljoin(ORIGIN+'/',patch.get('url') or '')
+  same_origin(purl)
+  pn=patch.get('bytes');psha=patch.get('sha256');rsha=patch.get('runtime_sha256')
+  if (urllib.parse.urlsplit(purl).path=='/downloads/ANetCode-'+v+'.zip'
+      and type(pn) is int and 1024<=pn<=MAX_BYTES
+      and re.fullmatch('[0-9a-f]{64}',psha or '') and re.fullmatch('[0-9a-f]{64}',rsha or '')):
+   return {'version':v,'url':purl,'bytes':pn,'sha256':psha,'runtime_sha256':rsha,'channel':'preview','signature':'unsigned','artifact_kind':'code_patch'}
  row=(data.get('windows') or {}).get('amd64') or data
  url=urllib.parse.urljoin(ORIGIN+'/',row.get('url') or row.get('download_url') or data.get('download_url') or '')
  same_origin(url)
@@ -77,7 +99,7 @@ def manifest(data,current):
  if type(n) is not int or not 1024<=n<=MAX_BYTES or not re.fullmatch('[0-9a-f]{64}',sha or ''):raise ValueError('update_integrity_required')
  signature=data.get('signature',{}).get('status',row.get('authenticode','unsigned'))
  if signature not in ('unsigned','verified'):raise ValueError('update_signature_state')
- return {'version':v,'url':url,'bytes':n,'sha256':sha,'channel':'preview','signature':signature}
+ return {'version':v,'url':url,'bytes':n,'sha256':sha,'channel':'preview','signature':signature,'artifact_kind':'full_installer'}
 def runtime(path):
  p=plain(path);r=read(p)
  if r.get('schema')!='anet-desktop-runtime/1':raise ValueError('runtime_schema')
@@ -108,9 +130,9 @@ def staged(data,current):
  if not marker.exists():return None
  record=read(marker);info=record['release']
  if version_key(info['version'])<=version_key(current['release']):return None
- checked=manifest({'schema':'anet-desktop-release/1','available':True,'channel':info['channel'],'version':info['version'],'windows':{'amd64':{'url':info['url'],'bytes':info['bytes'],'sha256':info['sha256'],'authenticode':info['signature']}},'signature':{'status':info['signature']}},current['release'])
+ checked=checked_release(info,current)
  target=plain(record['path'])
- if target.parent!=plain(data/'updates') or target.name!='ANetSetup-'+info['version']+'.exe':raise ValueError('staged_path_refused')
+ if target.parent!=plain(data/'updates') or target.name!=stage_filename(info):raise ValueError('staged_path_refused')
  verify_stage(target,checked)
  return {'schema':SCHEMA,'state':'staged','available':True,'current_version':current['release'],'version':info['version'],'release':checked,'reason':'更新已下载并核验，可离线安装。'}
 def check(path):
@@ -137,7 +159,9 @@ def verify_stage(p,info):
   out=subprocess.run(['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',ps],env={k:v for k,v in os.environ.items() if k.lower()!='psmodulepath'},capture_output=True,timeout=30,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   if out.returncode or out.stdout.decode().strip()!='Valid':raise ValueError('authenticode_validation_failed')
 def checked_release(info,current):
- return manifest({'schema':'anet-desktop-release/1','available':True,'channel':info['channel'],'version':info['version'],'windows':{'amd64':{'url':info['url'],'bytes':info['bytes'],'sha256':info['sha256'],'authenticode':info['signature']}},'signature':{'status':info['signature']}},current['release'])
+ if info.get('artifact_kind')=='code_patch':
+  return manifest({'schema':'anet-desktop-release/1','available':True,'channel':info['channel'],'version':info['version'],'patch':{'url':info['url'],'bytes':info['bytes'],'sha256':info['sha256'],'runtime_sha256':info.get('runtime_sha256','')}},current['release'],allow_patch=True)
+ return manifest({'schema':'anet-desktop-release/1','available':True,'channel':info['channel'],'version':info['version'],'windows':{'amd64':{'url':info['url'],'bytes':info['bytes'],'sha256':info['sha256'],'authenticode':info['signature']}},'signature':{'status':info['signature']}},current['release'],allow_patch=False)
 
 def ordinary(path):
  path=plain(path)
@@ -186,7 +210,7 @@ def download_status(data,current):
   try:live=process_token(rec['worker']['pid'])
   except OSError:return {'schema':SCHEMA,'state':'needs_attention','available':True,'current_version':current['release'],'version':info['version'],'release':info,'worker_unconfirmed':True,'reason':'已有下载工作者的退出状态尚未确认，没有重复启动。'}
   else:state='downloading' if live==rec.get('worker') else 'paused'
- partial=ordinary(data/'updates'/('ANetSetup-'+info['version']+'.exe.partial'));size=partial.stat().st_size if partial.exists() else 0
+ partial=ordinary(data/'updates'/(stage_filename(info)+'.partial'));size=partial.stat().st_size if partial.exists() else 0
  return {'schema':SCHEMA,'state':state,'available':True,'current_version':current['release'],'version':info['version'],'release':info,'downloaded_bytes':min(size,info['bytes']),'total_bytes':info['bytes'],'reason':'更新正在后台下载，可正常关闭客户端。' if state=='downloading' else '下载已暂停，已保留进度，下次启动可以继续。'}
 
 def launch_download(argv,log):
@@ -237,7 +261,7 @@ def download(path):
 def download_release(path,info):
  r,data,current=runtime(path);info=checked_release(info,current)
  if not info:raise ValueError('update_no_longer_newer')
- folder=plain(data/'updates');folder.mkdir(exist_ok=True);target=ordinary(folder/('ANetSetup-'+info['version']+'.exe'));state=folder/'staged.json'
+ folder=plain(data/'updates');folder.mkdir(exist_ok=True);target=ordinary(folder/stage_filename(info));state=folder/'staged.json'
  if target.exists():verify_stage(target,info)
  else:
   temp=ordinary(target.with_name(target.name+'.partial'));meta=ordinary(target.with_name(target.name+'.partial.json'));previous=read(meta) if meta.exists() else None
@@ -283,7 +307,7 @@ def schedule(path,wait_pid=None,restart=False):
  with update_lock(data):return _schedule(path,wait_pid,restart)
 def _schedule(path,wait_pid=None,restart=False):
  r,data,current=runtime(path);state=read(data/'updates/staged.json');info=state['release'];installer=plain(state['path'])
- if installer.parent!=plain(data/'updates') or installer.name!='ANetSetup-'+info['version']+'.exe':raise ValueError('staged_path_refused')
+ if installer.parent!=plain(data/'updates') or installer.name!=stage_filename(info):raise ValueError('staged_path_refused')
  if version_key(info['version'])<=version_key(current['release']):raise ValueError('update_downgrade_refused')
  verify_stage(installer,info)
  marker=data/'updates/apply.json'
@@ -329,7 +353,22 @@ def _finish(path,wait_pid=None,restart=False):
   wait_exit(wait_pid);verify_stage(Path(state['path']),info)
   current=read(data/'current.json')
   if version_key(info['version'])<=version_key(current['release']):raise ValueError('update_downgrade_refused')
-  argv=[state['path'],'--install','--start-services']
+  exec_path=state['path']
+  assembled_dir=None
+  if info.get('artifact_kind')=='code_patch':
+   assembled_dir=plain(data/'updates'/('assemble-'+uuid.uuid4().hex));assembled_dir.mkdir(parents=True,exist_ok=True)
+   setup_cs=Path(__file__).resolve().parent/'src/Setup.cs'
+   pin_cs=assembled_dir/'PayloadPin.cs'
+   pin_cs.write_text('namespace ANetSetup { static class PayloadPin { public const string RuntimeSha256="'+info['runtime_sha256']+'"; public const string CodeSha256="'+info['sha256']+'"; } }',encoding='utf-8')
+   rt_zip=assembled_dir/'runtime.zip'
+   ps_ext="$b=[IO.File]::ReadAllBytes('"+str(r['bootstrap_exe']).replace("'","''")+"');$a=[Reflection.Assembly]::Load($b);$s=$a.GetManifestResourceStream('runtime.zip');$f=[IO.File]::Create('"+str(rt_zip).replace("'","''")+"');$s.CopyTo($f);$f.Close();$s.Close()"
+   subprocess.run(['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',ps_ext],check=True,capture_output=True,timeout=60,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+   if digest(rt_zip)!=info['runtime_sha256']:raise ValueError('local_runtime_resource_digest_mismatch')
+   built_exe=assembled_dir/('ANetSetup-'+info['version']+'.exe')
+   csc=Path(os.environ.get('WINDIR',r'C:\Windows'))/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+   subprocess.run([str(csc),'/nologo','/target:winexe','/platform:x64','/optimize+','/utf8output','/r:System.Core.dll','/r:System.Web.Extensions.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.IO.Compression.dll','/r:System.IO.Compression.FileSystem.dll','/resource:'+str(rt_zip)+',runtime.zip','/resource:'+str(state['path'])+',code.zip','/out:'+str(built_exe),str(setup_cs),str(pin_cs)],check=True,capture_output=True,timeout=90,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+   exec_path=str(built_exe)
+  argv=[exec_path,'--install','--start-services']
   if before.get('fixture'):
    fixture=plain(before['fixture_root'])
    if fixture/'Data/ANetDesktop'!=data:raise ValueError('fixture_update_root_mismatch')
@@ -337,6 +376,7 @@ def _finish(path,wait_pid=None,restart=False):
   proc=subprocess.run(argv,stdin=subprocess.DEVNULL,capture_output=True,timeout=600,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
   after=read(data/'current.json')
   if proc.returncode or after.get('release')!=info['version']:raise RuntimeError('installer_activation_not_confirmed')
+  if assembled_dir and assembled_dir.exists():shutil.rmtree(assembled_dir,ignore_errors=True)
   atomic(marker,{'state':'applied','version':info['version'],'at':time.time(),'prior_version':before['release']})
   if restart:subprocess.Popen([str(Path(after['frontend_root'])/'ANetDesktop.exe'),'--runtime',str(Path(after['frontend_root'])/'install/runtime.json')],close_fds=True)
   return {'schema':SCHEMA,'state':'applied','version':info['version']}

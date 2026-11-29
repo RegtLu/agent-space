@@ -4,6 +4,7 @@ Only ANet's entry is merged into native configuration; unrelated settings and
 approval choices are preserved. Credentials and native chat history are not read.
 """
 import argparse
+import base64
 import copy
 import json
 import os
@@ -163,25 +164,107 @@ class Client:
             if self.deepseek_row(read_bytes(other)) is not None:
                 raise Conflict('deepseek_anet_already_in_another_layer')
 
+    def _quiet_launcher(self):
+        if os.name == 'nt':
+            for cand in (
+                Path(__file__).resolve().parents[1] / 'bin/anet-mcp-quiet.exe',
+                self.node / 'client/quiet-mcp/anet-mcp-quiet.exe',
+            ):
+                if cand.is_file() and not cand.is_symlink():
+                    return plain(cand)
+        return None
+
+    def _local_quiet_launcher(self):
+        if os.name == 'nt':
+            for cand in (
+                Path(__file__).resolve().parents[1] / 'bin/anet-local-quiet.exe',
+                self.node / 'client/quiet-mcp/anet-local-quiet.exe',
+            ):
+                if cand.is_file() and not cand.is_symlink():
+                    return plain(cand)
+        return None
+
+    def _effective_anet_binary(self, entry):
+        command = entry.get('command') if isinstance(entry, dict) else None
+        args = entry.get('args') if isinstance(entry, dict) else None
+        if (isinstance(command, str) and Path(command).is_absolute()
+                and Path(command).name.lower() == 'anet-mcp-quiet.exe'
+                and isinstance(args, list) and len(args) == 2 and args[1] == 'mcp'
+                and isinstance(args[0], str)):
+            return args[0]
+        return command
+
     def desired(self, harness):
-        result = {'command': str(self.require_binary()), 'args': ['mcp'],
-                  'env': {'ANET_DATA_DIR': str(self.node)}}
+        binary = str(self.require_binary())
+        quiet = self._quiet_launcher()
+        if quiet is not None and harness in ('codex', 'claude_code'):
+            result = {'command': str(quiet), 'args': [binary, 'mcp'],
+                      'env': {'ANET_DATA_DIR': str(self.node)}}
+        else:
+            result = {'command': binary, 'args': ['mcp'],
+                      'env': {'ANET_DATA_DIR': str(self.node)}}
         if harness == 'claude_code':
             result['type'] = 'stdio'
         if harness == 'deepseek_harness':
             result.update(serverName='anet', transport='stdio', toolCallTimeoutMs=900000)
         return result
 
+    def desired_local(self, harness):
+        py_raw = self.context.get('python_exe') or sys.executable
+        py_exe = os.path.realpath(py_raw) if Path(py_raw).exists() else str(py_raw)
+        h_root = os.path.realpath(self.context.get('harness_root') or Path(__file__).resolve().parents[1])
+        h_b64 = base64.b64encode(h_root.encode('utf-8')).decode('ascii')
+        boot = (
+            "import sys,base64,runpy;"
+            f"sys.path.insert(0,base64.b64decode('{h_b64}').decode('utf-8'));"
+            "runpy.run_module('anet_harnesses.local_mcp',run_name='__main__')"
+        )
+        env = {'ANET_DATA_DIR': str(self.node)}
+        if self.context.get('harness_config_path'):
+            env['ANET_HARNESS_CONFIG'] = str(self.context['harness_config_path'])
+        local_quiet = self._local_quiet_launcher()
+        if local_quiet is not None and harness in ('codex', 'claude_code', 'workbuddy', 'deepseek_harness'):
+            result = {'command': str(local_quiet), 'args': [py_exe, '-B', '-X', 'utf8', '-c', boot], 'env': env}
+        else:
+            result = {'command': py_exe, 'args': ['-B', '-X', 'utf8', '-c', boot], 'env': env}
+        if harness == 'claude_code':
+            result['type'] = 'stdio'
+        if harness == 'deepseek_harness':
+            result.update(serverName='anet_local', transport='stdio', toolCallTimeoutMs=900000)
+        return result
+
+    def owned_local(self, entry):
+        if not isinstance(entry, dict):
+            raise Conflict('existing_anet_entry_belongs_to_another_server')
+        args = entry.get('args')
+        if not isinstance(args, list) or not any(isinstance(a, str) and 'anet_harnesses.local_mcp' in a for a in args):
+            raise Conflict('existing_anet_entry_belongs_to_another_server')
+        env = entry.get('env') or {}
+        if not isinstance(env, dict) or not isinstance(env.get('ANET_DATA_DIR'), str):
+            raise Conflict('existing_anet_entry_has_no_device_binding')
+        if norm(env['ANET_DATA_DIR']) != norm(self.node):
+            raise Conflict('existing_anet_entry_uses_another_device')
+
     def owned(self, entry):
-        if not isinstance(entry, dict) or entry.get('args') != ['mcp']:
+        if not isinstance(entry, dict):
+            raise Conflict('existing_anet_entry_belongs_to_another_server')
+        command = entry.get('command')
+        args = entry.get('args')
+        is_quiet_wrapper = (
+            isinstance(command, str) and Path(command).is_absolute()
+            and Path(command).name.lower() == 'anet-mcp-quiet.exe'
+            and isinstance(args, list) and len(args) == 2 and args[1] == 'mcp'
+            and isinstance(args[0], str)
+        )
+        if not is_quiet_wrapper and args != ['mcp']:
             raise Conflict('existing_anet_entry_belongs_to_another_server')
         env = entry.get('env') or {}
         if not isinstance(env, dict) or not isinstance(env.get('ANET_DATA_DIR'), str):
             raise Conflict('existing_anet_entry_has_no_device_binding')
         if norm(env['ANET_DATA_DIR']) != norm(self.node) or env.get('ANET_ID') not in (None, '', 'default'):
             raise Conflict('existing_anet_entry_uses_another_device')
-        command = entry.get('command')
-        if not isinstance(command, str) or not Path(command).is_absolute() or Path(command).name.lower() not in ('anet', 'anet.exe'):
+        target_bin = args[0] if is_quiet_wrapper else command
+        if not isinstance(target_bin, str) or not Path(target_bin).is_absolute() or Path(target_bin).name.lower() not in ('anet', 'anet.exe'):
             raise Conflict('existing_anet_command_requires_review')
         if entry.get('type', 'stdio') != 'stdio' or entry.get('transport', 'stdio') != 'stdio':
             raise Conflict('existing_anet_transport_requires_review')
@@ -250,6 +333,50 @@ class Client:
         row = self.deepseek_row(raw)
         return row.get('config') if row else None
 
+    def deepseek_local_row(self, raw):
+        yaml, tree = self.yaml_nodes(raw)
+        found = []
+        def primitive(node):
+            if isinstance(node, yaml.ScalarNode):
+                if node.tag.endswith(':str'):
+                    return node.value
+                if node.tag.endswith(':bool'):
+                    return node.value.lower() == 'true'
+                if node.tag.endswith(':int'):
+                    return int(node.value)
+                return None
+            if isinstance(node, yaml.SequenceNode):
+                return [primitive(x) for x in node.value]
+            if isinstance(node, yaml.MappingNode):
+                return dict((primitive(k), primitive(v)) for k, v in node.value)
+            return None
+        def inspect(value):
+            if not isinstance(value, dict):
+                return
+            cfg = value.get('config')
+            if value.get('id') == 'anet-local-mcp' or isinstance(cfg, dict) and cfg.get('serverName') == 'anet_local':
+                found.append(value)
+            for key in ('insert', 'config'):
+                children = value.get(key)
+                if isinstance(children, list):
+                    for child in children:
+                        inspect(child)
+        for item in tree.value if tree else []:
+            inspect(primitive(item))
+        return found[0] if found else None
+
+    def read_local_entry(self, harness, raw):
+        if harness == 'codex':
+            try:
+                value = tomllib.loads((raw or b'').decode('utf-8-sig'))
+                return value.get('mcp_servers', {}).get('anet_local')
+            except (ValueError, UnicodeError, AttributeError):
+                return None
+        if harness == 'deepseek_harness':
+            row = self.deepseek_local_row(raw)
+            return row.get('config') if row else None
+        return parse(raw).get('mcpServers', {}).get('anet_local')
+
     def read_entry(self, harness, raw):
         if harness == 'codex':
             try:
@@ -265,14 +392,23 @@ class Client:
         old = self.read_entry(harness, raw)
         if old is not None:
             self.owned(old)
+        old_local = self.read_local_entry(harness, raw)
+        if old_local is not None:
+            self.owned_local(old_local)
         wanted = self.desired(harness)
         entry = copy.deepcopy(old or {})
         entry.update({k: v for k, v in wanted.items() if k != 'env'})
         entry.setdefault('env', {}).update(wanted['env'])
+
+        wanted_local = self.desired_local(harness)
+        local_entry = copy.deepcopy(old_local or {})
+        local_entry.update({k: v for k, v in wanted_local.items() if k != 'env'})
+        local_entry.setdefault('env', {}).update(wanted_local['env'])
+
         if harness == 'codex':
             text = (raw or b'').decode('utf-8-sig')
             match = re.search(r'(?m)^# >>> anet.*\r?\n[\s\S]*?^# <<< anet <<<[^\S\r\n]*\r?$', text)
-            if old is not None and not match:
+            if (old is not None or old_local is not None) and not match:
                 raise Conflict('codex_anet_entry_requires_manual_merge')
             if text.count('# >>> anet') > 1 or text.count(END) > 1:
                 raise Conflict('codex_duplicate_managed_block')
@@ -286,38 +422,102 @@ class Client:
                 raise Conflict('codex_managed_value_requires_review')
             entry.setdefault('startup_timeout_sec', 30)
             entry.setdefault('tool_timeout_sec', 900)
-            block = BEGIN + '\n[mcp_servers.anet]\n' + ''.join(k + ' = ' + literal(v) + '\n' for k, v in entry.items()) + END
+            local_entry.setdefault('startup_timeout_sec', 30)
+            local_entry.setdefault('tool_timeout_sec', 900)
+            block = (
+                BEGIN
+                + '\n[mcp_servers.anet]\n'
+                + ''.join(k + ' = ' + literal(v) + '\n' for k, v in entry.items())
+                + '\n[mcp_servers.anet_local]\n'
+                + ''.join(k + ' = ' + literal(v) + '\n' for k, v in local_entry.items())
+                + END
+            )
             updated = text[:match.start()] + block + text[match.end():] if match else text.rstrip() + ('\n\n' if text.strip() else '') + block + '\n'
             parsed = tomllib.loads(updated)
             previous = tomllib.loads(text)
             previous.setdefault('mcp_servers', {})['anet'] = entry
+            previous['mcp_servers']['anet_local'] = local_entry
             if parsed != previous:
                 raise Conflict('codex_unrelated_configuration_changed')
             return updated.encode('utf-8')
         if harness == 'deepseek_harness':
             text = (raw or b'').decode('utf-8-sig')
             match = re.search(r'(?m)^' + re.escape(YBEGIN) + r'\r?\n[\s\S]*?^' + re.escape(YEND) + r'[^\S\r\n]*\r?$', text)
-            if old is not None and not match:
+            if (old is not None or old_local is not None) and not match:
                 raise Conflict('deepseek_anet_entry_requires_manual_merge')
             if text.count(YBEGIN) > 1 or text.count(YEND) > 1:
                 raise Conflict('deepseek_duplicate_managed_block')
             # JSON flow values are legal YAML and safely escape paths/quotes.
             item = copy.deepcopy(self.deepseek_row(raw) or {})
             item.update(id='anet-mcp', name='@deepseek-ai/dsh-mcp-client', config=entry)
-            block = YBEGIN + '\n- ' + json.dumps({'insert': [item]}, ensure_ascii=False) + '\n' + YEND
+            local_item = copy.deepcopy(self.deepseek_local_row(raw) or {})
+            local_item.update(id='anet-local-mcp', name='@deepseek-ai/dsh-mcp-client', config=local_entry)
+            block = YBEGIN + '\n- ' + json.dumps({'insert': [item, local_item]}, ensure_ascii=False) + '\n' + YEND
             base = '' if text.strip() in ('[]', '---\n[]') else text
             updated = text[:match.start()] + block + text[match.end():] if match else base.rstrip() + ('\n' if base.strip() else '') + block + '\n'
             self.yaml_nodes(updated.encode())
             return updated.encode('utf-8')
         root = parse(raw)
-        root.setdefault('mcpServers', {})['anet'] = entry
+        servers = root.setdefault('mcpServers', {})
+        servers['anet'] = entry
+        servers['anet_local'] = local_entry
         return (json.dumps(root, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+    def unmerge(self, harness, raw):
+        old = self.read_entry(harness, raw)
+        old_local = self.read_local_entry(harness, raw)
+        if old is None and old_local is None:
+            return raw
+        if old is not None:
+            self.owned(old)
+        if old_local is not None:
+            self.owned_local(old_local)
+        text = (raw or b'').decode('utf-8-sig')
+        if harness == 'codex':
+            match = re.search(r'(?m)^# >>> anet.*\r?\n[\s\S]*?^# <<< anet <<<[^\S\r\n]*\r?\n?', text)
+            if not match or text.count('# >>> anet') > 1:
+                raise Conflict('codex_anet_entry_requires_manual_merge')
+            head, tail = text[:match.start()].rstrip('\r\n'), text[match.end():].lstrip('\r\n')
+            updated = head + ('\n\n' if head and tail else '\n' if head else '') + tail
+            expected = tomllib.loads(text)
+            expected.get('mcp_servers', {}).pop('anet', None)
+            expected.get('mcp_servers', {}).pop('anet_local', None)
+            if not expected.get('mcp_servers', True):
+                expected.pop('mcp_servers', None)
+            if tomllib.loads(updated) != expected:
+                raise Conflict('codex_unrelated_configuration_changed')
+            return updated.encode('utf-8')
+        if harness == 'deepseek_harness':
+            match = re.search(r'(?m)^' + re.escape(YBEGIN) + r'\r?\n[\s\S]*?^' + re.escape(YEND) + r'[^\S\r\n]*\r?\n?', text)
+            if not match or text.count(YBEGIN) > 1:
+                raise Conflict('deepseek_anet_entry_requires_manual_merge')
+            updated = text[:match.start()] + text[match.end():]
+            if not updated.strip():
+                updated = '[]\n'
+            self.yaml_nodes(updated.encode())
+            return updated.encode('utf-8')
+        root = parse(raw)
+        if isinstance(root.get('mcpServers'), dict):
+            root['mcpServers'].pop('anet', None)
+            root['mcpServers'].pop('anet_local', None)
+        return (json.dumps(root, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+
+    def remove_agent(self, harness):
+        path = self.path_for(harness)
+        with self.locked():
+            if harness == 'deepseek_harness':
+                self.check_deepseek_layers(path)
+            before = read_bytes(path)
+            after = self.unmerge(harness, before)
+            backup = self.commit(path, before, after)
+        return envelope(**self.agent(harness), backup_path=backup, reload_required=True)
 
     def agent(self, harness):
         path = self.path_for(harness)
         configured = False
+        local_configured = False
         state = 'not_configured'
-        detail = '点击连接，将 ANet 工具加入此智能体。'
+        detail = '点击连接，将 ANet 远端与同机协作工具加入此智能体。'
         disabled = False
         try:
             raw = read_bytes(path)
@@ -326,12 +526,23 @@ class Client:
             entry = self.read_entry(harness, raw)
             if entry is not None:
                 self.owned(entry)
-                configured = bool(self.binary and norm(entry['command']) == norm(self.binary))
+                configured = bool(self.binary and norm(self._effective_anet_binary(entry)) == norm(self.binary))
+                local_entry = self.read_local_entry(harness, raw)
+                if local_entry is not None:
+                    self.owned_local(local_entry)
+                    local_configured = True
                 disabled = entry.get('disabled') is True or entry.get('enabled') is False
                 if harness == 'deepseek_harness':
                     disabled = disabled or self.deepseek_row(raw).get('disabled') is True
                 state = 'disabled' if disabled else 'configured' if configured else 'update_available'
-                detail = '配置已保存；在智能体中重新加载 ANet 工具即可使用。' if configured else '可更新 ANet 连接。'
+                if configured:
+                    detail = (
+                        '配置已保存（远端网络与同机极速协作工具均已接入）；在智能体中重新加载即可使用。'
+                        if local_configured else
+                        '配置已保存；点击「重新配置」可同步接入同机多智能体协作工具。'
+                    )
+                else:
+                    detail = '可更新 ANet 连接。'
                 if disabled:
                     detail = '智能体中的 ANet 工具已停用，请在其设置中启用。'
         except Conflict as error:
@@ -339,13 +550,19 @@ class Client:
             detail = FRIENDLY.get(str(error), '已有 ANet 配置需要确认，请检查它是否属于当前设备。')
         command = {'codex': 'codex', 'claude_code': 'claude', 'workbuddy': 'WorkBuddy', 'deepseek_harness': 'dsh'}[harness]
         installed = bool(shutil.which(command))
+        if not installed and harness in ('codex', 'claude_code', 'deepseek_harness'):
+            try:
+                from .profiles import discover_harness_binary
+                installed = bool(discover_harness_binary(harness, self.home))
+            except Exception:
+                pass
         if harness == 'workbuddy' and 'config_home' not in self.context:
             installed = native_client()['presence'] == 'detected'
         # Profile presence is evidence of setup, not login or executable health.
         profile_present = path.parent.is_dir() if harness != 'claude_code' else (self.home / '.claude').is_dir()
         return {'id': harness, 'name': NAMES[harness], 'installed': installed,
                 'profile_present': profile_present, 'authenticated': 'not_checked',
-                'configured': configured, 'disabled': disabled, 'state': state,
+                'configured': configured, 'local_configured': local_configured, 'disabled': disabled, 'state': state,
                 'detail': detail, 'config_path': str(path), 'native_use': 'not_checked'}
 
     def agents(self):
@@ -366,9 +583,20 @@ class Client:
         if not result['configured']:
             return envelope(**result)
         proof = native_probe(self.require_binary(), self.node)
+        local_tools = 0
+        try:
+            from .local_mcp import TOOLS
+            local_tools = len(TOOLS) if result.get('local_configured') else 0
+        except Exception:
+            pass
+        detail_msg = (
+            'ANet 远端网络与同机协作工具服务均连接正常。'
+            if local_tools else 'ANet 工具服务连接正常。'
+        )
         # Transport handshake is not proof the selected harness has reloaded it.
         return envelope(**result, mcp_handshake=proof['mcp_handshake'],
-                        tool_count=proof['tool_count'], detail_check='ANet 工具服务连接正常。')
+                        tool_count=proof['tool_count'], local_tool_count=local_tools,
+                        detail_check=detail_msg)
 
     def workspace(self, path=None):
         if path is None:
@@ -401,6 +629,29 @@ class Client:
         return subprocess.run([str(self.require_binary()), *args], cwd=str(self.node), env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+    def upgrade_quiet_connections(self):
+        """Migrate existing owned entries only; never enable a missing connection."""
+        results = []
+        if sys.platform != 'win32':
+            return results
+        for harness in NAMES:
+            try:
+                with self.locked():
+                    path = self.path_for(harness)
+                    before = read_bytes(path)
+                    entry = self.read_entry(harness, before)
+                    if entry is None:
+                        results.append({'harness': harness, 'state': 'absent_preserved'})
+                        continue
+                    self.owned(entry)
+                    after = self.merge(harness, before)
+                    backup = self.commit(path, before, after)
+                    results.append({'harness': harness, 'state': 'upgraded' if before != after else 'current',
+                                    'backup': backup})
+            except Conflict as error:
+                results.append({'harness': harness, 'state': 'preserved', 'reason': str(error)})
+        return results
 
     def service(self, operation='status', service_id='node'):
         if service_id not in ('node', 'anet') or operation not in ('status', 'start', 'stop', 'restart'):
@@ -495,6 +746,8 @@ def execute(request, context):
             return client.agents()
         if action in ('connect', 'configure_agent'):
             return client.configure_agent(request.get('harness'))
+        if action == 'disconnect':
+            return client.remove_agent(request.get('harness'))
         if action == 'verify':
             return client.verify(request.get('harness'))
         if action == 'workspace':

@@ -167,6 +167,7 @@ class HarnessService:
         self.stop = threading.Event()
         self.codex_events = []
         self.codex_items = {}
+        self.live_progress = {}
         self.native_inputs = NativeInputRequests()
         self.codex_native_inputs = CodexNativeInput(self.ledger,lambda:self.rpcs.get('codex'))
         self.codex_goal_events={}
@@ -216,7 +217,8 @@ class HarnessService:
                 if importlib.util.find_spec('claude_agent_sdk') is None:
                     raise UnsupportedCapability('Claude Agent SDK 尚未安装。')
                 adapter = ClaudeCodeAdapter(self.ledger, path,native_inputs=self.native_inputs,
-                                            permission_mode=options.get('permission_mode'))
+                                            permission_mode=options.get('permission_mode'),
+                                            on_event=self._record_live_progress)
             elif harness == 'deepseek_harness':
                 if not all(options.get(k) for k in ('dsh_home','provider','model')):
                     raise UnsupportedCapability('请先设置 DeepSeek Harness 提供商、模型和专用工作目录。')
@@ -263,6 +265,24 @@ class HarnessService:
         except AuthorizationRequired as error:return public_status(error.reason_code,surface=surface)
         except Exception:return public_status('broker_unavailable',surface=surface)
 
+    def _record_live_progress(self, operation_id, item):
+        if not operation_id or not isinstance(item, dict):
+            return
+        entry = {'kind': str(item.get('kind') or 'working')[:32],
+                 'label': str(item.get('label') or '')[:80],
+                 'detail': str(item.get('detail') or '')[:120],
+                 'at': round(time.time(), 2)}
+        if item.get('preview'):
+            entry['preview'] = str(item['preview'])[:400]
+        with self.lock:
+            steps = self.live_progress.setdefault(operation_id, [])
+            if steps and steps[-1]['kind'] == entry['kind'] and steps[-1]['detail'] == entry['detail']:
+                steps[-1] = entry
+            else:
+                steps.append(entry)
+                if len(steps) > 12:
+                    del steps[:-12]
+
     def _monitor_codex(self):
         rpc = self.rpcs['codex']
         while not self.stop.is_set():
@@ -270,12 +290,29 @@ class HarnessService:
                 event = rpc.notification(timeout=.15)
                 p = event.get('params', {})
                 key = (p.get('threadId'), p.get('turnId') or p.get('turn', {}).get('id'))
-                if event.get('method') == 'item/completed' and p.get('item', {}).get('type') == 'agentMessage':
-                    self.codex_items.setdefault(key, {})[p['item']['id']] = p['item']
-                if event.get('method') == 'turn/completed':
+                method = event.get('method')
+                if method in ('item/started', 'item/completed') and isinstance(p.get('item'), dict):
+                    item = p['item']
+                    itype = item.get('type') or ''
+                    if method == 'item/completed' and itype == 'agentMessage':
+                        self.codex_items.setdefault(key, {})[item['id']] = item
+                    turn_id = p.get('turnId') or item.get('turnId')
+                    if turn_id:
+                        for row in self.ledger.operations():
+                            if row['kind'] == 'prompt' and row['native_id'] == turn_id:
+                                if itype in ('commandExecution', 'command_execution'):
+                                    self._record_live_progress(row['id'], {'kind': 'command', 'label': '正在执行命令', 'detail': str(item.get('command') or '')[:120]})
+                                elif itype in ('fileChange', 'file_change'):
+                                    self._record_live_progress(row['id'], {'kind': 'file_edit', 'label': '正在修改文件'})
+                                elif itype in ('mcpToolCall', 'toolCall', 'mcp_tool_call'):
+                                    self._record_live_progress(row['id'], {'kind': 'tool_call', 'label': '正在调用工具', 'detail': str(item.get('tool') or item.get('name') or '')[:80]})
+                                elif itype == 'agentMessage' and item.get('text'):
+                                    self._record_live_progress(row['id'], {'kind': 'streaming', 'label': '正在整理回复', 'preview': str(item.get('text'))[-360:]})
+                                break
+                if method == 'turn/completed':
                     self.codex_events.append(event)
                     self.codex_last_turn[p.get('threadId')]=p.get('turn',{})
-                if event.get('method') == 'thread/goal/updated':
+                if method == 'thread/goal/updated':
                     self.codex_goal_events[p.get('threadId')]=p.get('goal',{})
             except ObservationTimeout:
                 pass
@@ -496,8 +533,11 @@ class HarnessService:
             row=self.ledger.get(operation_id)
         with self.ledger.connect() as c:req=c.execute('SELECT * FROM requests WHERE id=?',(operation_id,)).fetchone()
         job=self.jobs.get(operation_id)
+        with self.lock:
+            progress = list(self.live_progress.get(operation_id) or [])
         return {'operation':operation_view(row),'local_worker_active':bool(job and not job.done()),
                 'local_error':req['error'] if req else None,
+                'live_progress':progress,
                 'state':'not_found' if not row and not req else row['state'] if row else 'queued_unverified',
                 'retry_authorized':False}
 

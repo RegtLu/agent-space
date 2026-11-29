@@ -218,6 +218,31 @@ class ChatTests(unittest.TestCase):
         view = self.service.conversation('u1', self.thread)
         self.assertEqual([m['role'] for m in view['messages']], ['user'])
 
+    def test_completed_reply_embedded_taskd_trace_and_model_selection(self):
+        self.service.send('u1', self.thread, self.request('hi') | {'model': 'gpt-6.2-astra', 'reasoning_effort': 'low'})
+        self.run_queued()
+        task = Node.sends[0][2]
+        self.assertIn('"model": "gpt-6.2-astra"', Node.sends[0][1])
+        self.assertIn('"reasoning_effort": "low"', Node.sends[0][1])
+        envelope = (
+            'TASKD {"protocol":"taskd/1","task":"%s","state":"running","elapsed_s":4.2,'
+            '"session_reused":false,"session_ref":"sess_1234567890abcdef12345678",'
+            '"model":"gpt-6.2-astra","reasoning_effort":"low",'
+            '"usage":{"input_tokens":19000,"cached_input_tokens":8000,"output_tokens":40},'
+            '"steps":[{"kind":"session","label":"已建立执行会话","detail":"","at":1}]}'
+        ) % task
+        Node.threads[task] = {
+            'state': 'completed',
+            'messages': [{'msg_id': 'm1', 'from': 'bpeer1', 'body': '你好，已就绪。\n\n' + envelope}],
+        }
+        view = self.service.conversation('u1', self.thread)
+        self.assertEqual(view['messages'][-1]['text'], '你好，已就绪。')
+        self.assertTrue(view['session_active'])
+        self.assertEqual(view['continuation_mode'], 'native_session')
+        self.assertEqual(view['last_trace']['model'], 'gpt-6.2-astra')
+        self.assertEqual(view['last_trace']['reasoning_effort'], 'low')
+        self.assertEqual(view['last_trace']['usage']['input_tokens'], 19000)
+
 
 if __name__ == '__main__':
     unittest.main()
