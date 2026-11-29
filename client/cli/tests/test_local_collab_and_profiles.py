@@ -304,6 +304,81 @@ class LocalCollabAndProfilesTest(unittest.TestCase):
         self.assertTrue(latest.get('auto_effort'))
         self.assertGreaterEqual(len(latest.get('steps', [])), 2)
 
+    def test_executor_and_quick_callsites_preserve_auto_effort_and_multimodal(self):
+        from taskd.activity import Activity, execution
+        from taskd.executors.codex import _parse_codex_event
+        from taskd.quick import QuickResponder
+        from taskd.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'act').mkdir(parents=True, exist_ok=True)
+            act = Activity(root / 'act')
+            steps = []
+            with execution(act, 't-item-upd', 10, on_step=steps.append):
+                _parse_codex_event(
+                    '{"type":"item.updated","item":{"type":"command_execution","command":"pytest","aggregated_output":"line1\\n3 passed in 0.4s"}}',
+                    {},
+                )
+            self.assertTrue(any('3 passed in 0.4s' in s.get('detail', '') for s in steps))
+
+            # Verify QuickResponder._answer passes images, auto-effort -> 'medium' (with file), and returns .anet_out files
+            work_dir = root / 'ws'
+            work_dir.mkdir()
+            in_root = root / 'inputs'
+            store = Store(root / 'state')
+            replies = []
+            captured_exec = []
+
+            class FakeTransport:
+                def get(self, tid):
+                    payload = json.dumps({
+                        'conversation_id': 'c1',
+                        'message': '你好，看下截图',
+                        'reasoning_effort': 'auto',
+                    }, ensure_ascii=False)
+                    return {
+                        'id': tid, 'peer': 'bpeer', 'state': 'submitted',
+                        'messages': [{'id': 'm1', 'role': 'requester', 'text': '来自用户的直接对话。\n' + payload, 'files': [{'name': 'shot.png'}]}],
+                    }
+
+                def pull(self, tid, dest):
+                    dest.mkdir(parents=True, exist_ok=True)
+                    (dest / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\nfake')
+
+                def reply(self, tid, text, state, files=None):
+                    replies.append((tid, text, state, [Path(f).name for f in (files or [])]))
+
+            class FakeExec:
+                name = 'codex'
+                accepts_model_selection = True
+                caps = {'images': True}
+
+                def run(self, prompt, *, work_dir, timeout, session=None, mode='task', **kwargs):
+                    captured_exec.append(kwargs)
+                    out_dir = Path(work_dir) / '.anet_out'
+                    out_dir.mkdir(exist_ok=True)
+                    (out_dir / 'chart.png').write_bytes(b'\x89PNG\r\n\x1a\nout')
+                    return ExecResult(True, '已查看截图并生成图表', session_id='s1', duration=0.3,
+                                      usage={'input_tokens': 50, 'output_tokens': 10, 'auto_effort': True})
+
+            qr = QuickResponder(FakeExec(), FakeTransport(), store, work_dir, {'anet_root': str(root)}, in_root)
+            qr.router.resolve_dispatch = lambda profile_id=None: (qr.executor, None)
+            (root / 'state' / 'quick').mkdir(parents=True, exist_ok=True)
+            from taskd.store import atomic_json
+            import threading
+            qr.cancel_events['ix_mm1'] = threading.Event()
+            atomic_json(qr._path('ix_mm1'), {'id': 'ix_mm1', 'peer': 'bpeer', 'seen': [], 'replies': 0, 'work_dir': str(work_dir)})
+            qr._answer('ix_mm1')
+
+            self.assertEqual(len(captured_exec), 1)
+            self.assertEqual(captured_exec[0]['reasoning_effort'], 'medium')
+            self.assertEqual([p.name for p in captured_exec[0]['images']], ['shot.png'])
+            comp = [r for r in replies if r[2] == 'completed']
+            self.assertEqual(len(comp), 1)
+            self.assertEqual(comp[0][3], ['chart.png'])
+            self.assertIn('"auto_effort":true', comp[0][1])
+
 
 if __name__ == '__main__':
     unittest.main()

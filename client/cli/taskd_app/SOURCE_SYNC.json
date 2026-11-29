@@ -1,7 +1,7 @@
 {
   "schema": "taskd-public-source-sync/1",
   "reason": "Retain the already installed taskd 1.9.6 when rebuilding the source repository. No private node state is included.",
-  "source_desktop_release": "0.3.0-preview.12",
+  "source_desktop_release": "0.3.0-preview.14",
   "source_code_archive_sha256": "840a50103739467ad489b8647ea84a525d5856e2abf2e3060c00ed917f8c701b",
   "taskd_version": "1.9.6",
   "files": [
@@ -85,13 +85,23 @@
   "local_extensions": [
     {
       "path": "taskd/executors/base.py",
-      "reason": "Preserve existing zero-token auto effort classifier API",
+      "reason": "Zero-token auto reasoning effort classifier API",
       "sha256": "7d6645c9bc46000a48fe60b49b2298f9f76136ec108b14ade1e027348019c042"
     },
     {
+      "path": "taskd/executors/codex.py",
+      "reason": "Auto effort resolution and item.updated live command output streaming",
+      "sha256": "e9a88cf1e636c2135342be758841ca71e4864c52f0494cffb3b290e6d5c5cf41"
+    },
+    {
+      "path": "taskd/executors/claude_cli.py",
+      "reason": "Auto effort resolution for Claude Code CLI executor",
+      "sha256": "d4ded1116d6c5e5bca92ffae0f61762c7d3cb1a82ba1a2053c0935b67a6c1c75"
+    },
+    {
       "path": "taskd/quick.py",
-      "reason": "Preserve existing progress metadata and rolling ticker API",
-      "sha256": "163ddd5392b3931fb1a5cf92e92bcbe2f5569b73fed408eb911269f6628e87e5"
+      "reason": "Continuous rolling progress ticker, auto effort dispatch, and multimodal image/.anet_out file transfer",
+      "sha256": "6a77e993f121ab833c65ac6c0c6917a8110ab8b854fd20c33ea9fd243eb50fa4"
     }
   ]
 }

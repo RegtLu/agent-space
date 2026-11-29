@@ -6,7 +6,7 @@
 
 从[门户下载页](https://124.222.173.36:8888/download)获取当前安装包、系统要求和 SHA-256。
 
-- **Windows 10 / 11 x64** 使用 `0.3.0-preview.13`（支持约 `18 MB` 轻量代码增量热更新）。下载并打开安装包，按向导安装，启动 ANet 桌面端后登录门户账户并配置智能体角色端点，即可在桌面端或网页门户连接图中直接点击在线智能体对话办事。预览安装包支持通过 `client/windows/installer/sign-release.ps1` 进行 Authenticode 签名。
+- **Windows 10 / 11 x64** 使用 `0.3.0-preview.14`（支持约 `18 MB` 轻量代码增量热更新）。下载并打开安装包，按向导安装，启动 ANet 桌面端后登录门户账户并配置智能体角色端点，即可在桌面端或网页门户连接图中直接点击在线智能体对话办事。预览安装包支持通过 `client/windows/installer/sign-release.ps1` 进行 Authenticode 签名。
 - **macOS / Linux** 使用 CLI `0.3.0-preview.5`。安装脚本自动选择 Apple Silicon 或 Linux x86_64 原生包，其他受支持环境可使用需要 Python 3.11+ 与 OpenSSH 的兼容包。
 
 ```sh
