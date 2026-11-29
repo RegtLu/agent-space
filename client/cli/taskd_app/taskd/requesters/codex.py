@@ -159,7 +159,7 @@ class CodexRequester:
         sid = rec['request']['session']
         wanted = (rec.get('ack') or {}).get('turn_id')
         target = None
-        for turn in api.pages('thread/turns/list', {'threadId': sid, 'sortDirection': 'desc', 'itemsView': 'full'}):
+        for turn in api.pages('thread/turns/list', {'threadId': sid, 'sortDirection': 'desc', 'itemsView': 'notLoaded'}):
             if wanted and turn['id'] == wanted:
                 target = turn
                 break
@@ -207,6 +207,6 @@ class CodexRequester:
             return turn.get('items', [])
         # Current app-server returns ThreadItemEntry wrappers, not bare items.
         # Keep the exact turn association; never search chat text to infer binding.
-        entries = api.pages('thread/items/list', {'threadId': session, 'turnId': turn['id'], 'sortDirection': 'asc'})
-        return [entry['item'] for entry in entries
-                if entry.get('turnId') == turn['id'] and isinstance(entry.get('item'), dict)]
+        entries = api.pages('thread/items/list', {'threadId': session, 'turnId': turn['id'], 'sortDirection': 'asc'}, page_size=1)
+        return (entry['item'] for entry in entries
+                if entry.get('turnId') == turn['id'] and isinstance(entry.get('item'), dict))

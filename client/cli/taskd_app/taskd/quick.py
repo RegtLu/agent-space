@@ -20,7 +20,6 @@ from .maintenance import AdmissionGate
 from .protocol import parse_message
 from .store import atomic_json, read_json, safe_name, utcnow
 from .activity import execution
-from .executors.base import classify_auto_effort
 from .resources import Resources, capacity, workspace
 from .prompts import resource_rules
 from .protocol import status_line
@@ -32,8 +31,6 @@ DEFAULT_TIMEOUT = 300
 SESSION_TTL = 6 * 3600
 PROGRESS_MIN_INTERVAL = 0.85
 MAX_STEPS = 24
-IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.gif'}
-EFFORT_CN = {'low': '快速', 'medium': '均衡', 'high': '深度', 'xhigh': '超强', 'max': '极限'}
 THINKING_MILESTONES = (
     (3.2, 'thinking', '正在结合上下文梳理执行脉络…'),
     (7.5, 'thinking', '正在深入推演方案细节与边界条件…'),
@@ -401,11 +398,8 @@ class QuickResponder:
             if isinstance(req_model, str) and len(req_model) <= 64 and all(c.isalnum() or c in '._:-' for c in req_model) and req_model:
                 session_info['model'] = req_model
             req_eff = direct.get('reasoning_effort')
-            if req_eff in ('auto', 'low', 'medium', 'high', 'xhigh', 'max'):
+            if req_eff in ('low', 'medium', 'high', 'xhigh', 'max'):
                 session_info['reasoning_effort'] = req_eff
-            elif not session_info['reasoning_effort']:
-                session_info['reasoning_effort'] = 'auto'
-            out_hint = '\n（如需向用户直接展示生成的图片、图表或结果文件，请将文件保存到当前工作目录的 `.anet_out/` 文件夹内，系统会自动随回复发回对话框。）'
             stored = self._lookup_session(peer, conv_id, expected_ref=direct.get('session_ref'), profile_id=session_info['profile'])
             if stored:
                 session_info.update(session_id=stored['session_id'], work_dir=stored.get('work_dir'), session_reused=True)
@@ -414,7 +408,7 @@ class QuickResponder:
             # Compact first-turn or fallback prompt without double JSON/bracket wrapping
             agent_meta = direct.get('agent') or {}
             hist = direct.get('history') or []
-            parts = ['准则：自然简洁回复；简单问候、身份询问或当前无记录的历史问题直接如实简答，无需盲目运行命令遍历目录；需要查看文件、执行命令或操作软件时再按需调用工具。' + out_hint]
+            parts = ['准则：自然简洁回复；简单问候、身份询问或当前无记录的历史问题直接如实简答，无需盲目运行命令遍历目录；需要查看文件、执行命令或操作软件时再按需调用工具。']
             if prof_meta:
                 parts.append('当前执行角色：%s（基于 %s）' % (prof_meta.get('name', ''), prof_meta.get('harness_label', '')))
                 if prof_meta.get('role_prompt'):
@@ -433,16 +427,8 @@ class QuickResponder:
         body = '\n'.join('[%s] %s' % (names[0 if theirs else 1], text) for theirs, text in turns)
         return head + '\n\n' + body + tail, sample, session_info
 
-    def _reply(self, tid, text, state, files=None):
+    def _reply(self, tid, text, state):
         try:
-            if files:
-                try:
-                    self.transport.reply(tid, text, state, files=files)
-                    return True
-                except TypeError:
-                    pass
-                except Exception as fe:
-                    self.log.warning('quick reply with files for %s degraded to text-only: %s', tid, fe)
             self.transport.reply(tid, text, state)
             return True
         except Exception as e:
@@ -482,16 +468,8 @@ class QuickResponder:
                 atomic_json(self._path(tid), state)
                 return
             prompt, sample, session_info = self._prompt(full['messages'], tid, peer=state.get('peer'))
-            now_ts = round(time.time(), 2)
-            init_step = {
-                'kind': 'session',
-                'label': '对端节点已接收指令，正在分配执行资源',
-                'detail': '复用已有上下文会话' if session_info['session_reused'] else '初始化工作空间上下文',
-                'at': now_ts,
-            }
             self._reply(tid, _say('working', sample) + '\n\n' + status_line({
-                'task': tid, 'state': 'accepted', 'session_reused': session_info['session_reused'],
-                'activity': init_step, 'steps': [init_step],
+                'task': tid, 'state': 'queued', 'session_reused': session_info['session_reused'],
                 'scheduling': {'state': 'waiting_slot', 'resource': resource}}), 'working')
             work_dir = Path(session_info['work_dir'] or state.get('work_dir') or self.work_dir)
             cancel = self.cancel_events[tid]
@@ -507,11 +485,9 @@ class QuickResponder:
                     new = [m for m in full['messages'] if m['role'] == 'requester' and m['id'] not in state['seen']]
                     if not new:
                         return
-                in_dir = self.inputs_root / safe_name(tid)
-                has_incoming_files = any(m.get('files') for m in new)
-                if has_incoming_files:
+                if any(m.get('files') for m in new):
                     try:
-                        self.transport.pull(tid, in_dir)
+                        self.transport.pull(tid, self.inputs_root / safe_name(tid))
                     except Exception as e:
                         self.log.warning('could not fetch the files of %s: %s', tid, e)
                 prompt, sample, session_info = self._prompt(full['messages'], tid, peer=state.get('peer'))
@@ -520,92 +496,25 @@ class QuickResponder:
                 if state['replies'] >= MAX_REPLIES:
                     self._reply(tid, _say('cap', sample, n=MAX_REPLIES), 'failed')
                 else:
-                    target_exec, prof_meta = self.router.resolve_dispatch(session_info.get('profile'))
-                    img_files = []
-                    if in_dir.is_dir() and getattr(target_exec, 'caps', {}).get('images'):
-                        img_files = [
-                            p for p in sorted(in_dir.rglob('*'))
-                            if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES and p.stat().st_size <= 8 * 1024 * 1024
-                        ][:4]
-                    raw_eff = session_info.get('reasoning_effort') or 'auto'
-                    auto_matched = (raw_eff == 'auto')
-                    resolved_eff = (
-                        classify_auto_effort(sample, has_files=bool(has_incoming_files or img_files))
-                        if auto_matched else raw_eff
-                    )
-                    init_meta = {}
-                    if prof_meta:
-                        init_meta.update(profile=prof_meta['id'], profile_name=prof_meta['name'], harness=prof_meta['harness'])
-                    if session_info.get('model'):
-                        init_meta['model'] = session_info['model']
-                    if resolved_eff:
-                        init_meta['reasoning_effort'] = resolved_eff
-                    if auto_matched:
-                        init_meta['auto_effort'] = True
-                    broadcaster = ProgressBroadcaster(
-                        self._reply, tid, session_reused=session_info['session_reused'], meta=init_meta
-                    )
-                    broadcaster.steps.append(init_step)
-                    if has_incoming_files and in_dir.is_dir():
-                        pulled_names = [p.name for p in sorted(in_dir.rglob('*')) if p.is_file()][:4]
-                        if pulled_names:
-                            broadcaster.steps.append({
-                                'kind': 'file_edit',
-                                'label': f'已接收随信附件（{len(pulled_names)} 个）',
-                                'detail': ', '.join(pulled_names)[:100],
-                                'at': round(time.time(), 2),
-                            })
-                    eng_label = (prof_meta or {}).get('name') or getattr(target_exec, 'name', '智能体')
-                    eff_desc = f'{EFFORT_CN.get(resolved_eff, resolved_eff)}推理' + ('（智能自动匹配）' if auto_matched else '')
-                    mdl_desc = session_info.get('model') or (prof_meta or {}).get('default_model') or '默认模型'
-                    broadcaster.record({
-                        'kind': 'session',
-                        'label': f'正在启动 {eng_label} 处理请求',
-                        'detail': f'{mdl_desc} · {eff_desc}',
-                        'at': round(time.time(), 2),
-                    }, synthetic=True)
-                    broadcaster.flush(force=True)
-                    broadcaster.start_ticker()
+                    broadcaster = ProgressBroadcaster(self._reply, tid, session_reused=session_info['session_reused'])
                     with self.lock:
                         self.executing.add(tid)
                         self.broadcasters[tid] = broadcaster
                     # Avoid repeating boilerplate resource_rules when resuming an already-initialized session
                     run_prompt = prompt if session_info['session_reused'] else (prompt + '\n\n' + resource_rules(resource))
+                    target_exec, prof_meta = self.router.resolve_dispatch(session_info.get('profile'))
                     run_kwargs = {}
-                    if img_files:
-                        run_kwargs['images'] = tuple(img_files)
                     if getattr(target_exec, 'accepts_model_selection', False):
                         run_kwargs['model_override'] = session_info.get('model')
-                        run_kwargs['reasoning_effort'] = resolved_eff
+                        run_kwargs['reasoning_effort'] = session_info.get('reasoning_effort')
                     if getattr(target_exec, 'name', '') == 'claude_code' and session_info.get('role_prompt') and not session_info['session_reused']:
                         run_kwargs['role_prompt'] = session_info.get('role_prompt')
-                    out_box = work_dir / '.anet_out'
-                    before_out = {
-                        p: p.stat().st_mtime_ns
-                        for p in (out_box.rglob('*') if out_box.is_dir() else ())
-                        if p.is_file()
-                    }
-                    try:
-                        with execution(self.activity, 'quick-' + tid, self.timeout, on_step=broadcaster.record):
-                            r = target_exec.run(run_prompt, work_dir=work_dir,
-                                                timeout=self.timeout, mode='task',
-                                                session=session_info['session_id'], cancel=cancel, **run_kwargs)
-                    finally:
-                        broadcaster.close()
+                    with execution(self.activity, 'quick-' + tid, self.timeout, on_step=broadcaster.record):
+                        r = target_exec.run(run_prompt, work_dir=work_dir,
+                                            timeout=self.timeout, mode='task',
+                                            session=session_info['session_id'], cancel=cancel, **run_kwargs)
                     if cancel.is_set() or self.stopping.is_set():
                         return
-                    out_files = []
-                    if out_box.is_dir():
-                        budget = 1_100_000
-                        for p in sorted(out_box.rglob('*'), key=lambda x: x.stat().st_mtime_ns if x.is_file() else 0, reverse=True):
-                            if not p.is_file() or p.is_symlink():
-                                continue
-                            if before_out.get(p) == p.stat().st_mtime_ns:
-                                continue
-                            sz = p.stat().st_size
-                            if 0 < sz <= budget and len(out_files) < 4:
-                                out_files.append(p)
-                                budget -= sz
                     text = (r.text or '').strip()
                     if r.ok and text:
                         session_ref = self._remember_session(state.get('peer'), session_info['conversation_id'], r.session_id, work_dir, profile_id=session_info.get('profile'))
@@ -624,11 +533,11 @@ class QuickResponder:
                                 meta_extra['reasoning_effort'] = r.usage['reasoning_effort']
                         if session_info['conversation_id'] and (session_ref or getattr(r, 'usage', None) or broadcaster.steps):
                             final_status = status_line(broadcaster.snapshot(**meta_extra))
-                            self._reply(tid, text + '\n\n' + final_status, 'completed', files=out_files or None)
+                            self._reply(tid, text + '\n\n' + final_status, 'completed')
                         else:
                             if session_ref or getattr(r, 'usage', None) or broadcaster.steps:
                                 broadcaster.flush(force=True, **meta_extra)
-                            self._reply(tid, text, 'completed', files=out_files or None)
+                            self._reply(tid, text, 'completed')
                     else:
                         reason = 'timed out' if r.timed_out else (r.error or 'empty answer')
                         self._reply(tid, _say('failed', sample, reason=reason), 'failed')

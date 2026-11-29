@@ -32,6 +32,20 @@ class DurableQuick:
                 if not op.get('native_resolved'):
                     self._retain(state)
 
+    def _owner_context(self,state,operation,cancel):
+        q=self.q;broker=getattr(q,'owner_inputs',None)
+        if broker is None or not getattr(q.executor,'owner_input_supported',False):return None
+        def active():
+            current=read_json(q._path(state['id']),{})
+            return (not q.stopping.is_set() and not cancel.is_set()
+                and current.get('peer')==state.get('peer') and q.accepts_peer(state.get('peer'))
+                and (current.get('operation') or {}).get('operation_id')==operation['operation_id']
+                and not (current.get('operation') or {}).get('finished'))
+        def notice(tid,operation_id,value):
+            if active():q._reply(tid,'Executor input/capability status: '+value['state'],'working')
+        return broker.context(state['id'],operation['operation_id'],q.executor.runner.harness,active,
+                              requester_aid=state.get('peer'),notify=notice)
+
     def _save(self, state):
         atomic_json(self.q._path(state['id']), state)
 
@@ -256,11 +270,13 @@ class DurableQuick:
                 op['state'] = 'dispatching'
                 self._save(state)
                 self._retain(state)
+                extra={'owner_input':self._owner_context(state,op,cancel)} if getattr(q.executor,'owner_input_supported',False) else {}
                 invoke = lambda: q.executor.run(op['prompt'], work_dir=work_dir, timeout=q.timeout,
-                    mode='task', cancel=cancel, operation_id=op['operation_id'])
+                    mode='task', cancel=cancel, operation_id=op['operation_id'],**extra)
             else:
+                extra={'owner_input':self._owner_context(state,op,cancel)} if getattr(q.executor,'owner_input_supported',False) else {}
                 invoke = lambda: q.executor.observe(op['operation_id'], work_dir=work_dir,
-                    timeout=min(q.timeout, 10), cancel=cancel)
+                    timeout=min(q.timeout, 10), cancel=cancel, **extra)
             from .quick import ProgressBroadcaster
             broadcaster = ProgressBroadcaster(q._reply, tid, session_reused=bool(op.get('session_reused')))
             with q.lock:

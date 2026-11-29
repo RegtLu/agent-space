@@ -14,7 +14,7 @@ import shutil
 
 from ..activity import emit_step
 from ..platform import proc
-from .base import ExecResult, Executor, classify_auto_effort
+from .base import ExecResult, Executor
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 MODEL_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,64}$')
@@ -106,14 +106,7 @@ class ClaudeCliExecutor(Executor):
         cand_model = model_override or self.model
         if cand_model and isinstance(cand_model, str) and MODEL_ID_RE.fullmatch(cand_model):
             chosen_model = cand_model
-        auto_picked = False
-        if reasoning_effort == 'auto':
-            eff = classify_auto_effort(prompt, has_files=bool(images), allowed=('low', 'medium', 'high'))
-            auto_picked = True
-        elif reasoning_effort in EFFORTS:
-            eff = reasoning_effort
-        else:
-            eff = self.reasoning_effort or 'medium'
+        eff = reasoning_effort if reasoning_effort in EFFORTS else (self.reasoning_effort or 'medium')
 
         argv = [
             self.command,
@@ -136,8 +129,6 @@ class ClaudeCliExecutor(Executor):
             argv += ['--json-schema', json.dumps(schema, ensure_ascii=False)]
 
         usage_box = {}
-        if auto_picked:
-            usage_box['auto_effort'] = True
         result_done = [False]
         last_msg = ['']
         sid_box = [session if resumed else None]

@@ -495,11 +495,34 @@ def make_updater(node, cfg, daemon=None, log=None):
 
 
 def cmd_serve(args):
+    # Persistent offline maintenance is evaluated before config migration,
+    # transport construction, owner inputs, recovery or any business admission.
+    from .owner_maintenance import HOLD, held_serve
+    if (Path(args.data_dir) / 'taskd' / HOLD).exists():
+        return held_serve(Path(args.data_dir) / 'taskd')
     node = Node(args.data_dir, args.anet)
     cfg = node.config()
     if cfg.get('uninstalled_at'):
         raise SystemExit('taskd was uninstalled for this node')
     log = setup_log(node.root, args.verbose)
+    from .collaboration import migration
+    migrated=migration(cfg,node.data_dir)
+    if migrated!=cfg:
+        backup=node.root/'config.before-collaboration-authorization.json'
+        if not backup.exists():atomic_json(backup,cfg)
+        atomic_json(node.config_path,migrated);cfg=migrated
+        log.info('migrated existing portal receiver collaboration authorization')
+        if (read_json(node.root/'selftest.json',{}) or {}).get('ok'):
+            run_selftest(node,cfg,Path(__file__).resolve().parent.parent)
+    from .artifact_config import defaults as artifact_defaults
+    with_artifacts = artifact_defaults(cfg, node.data_dir)
+    if with_artifacts != cfg:
+        backup = node.root / 'config.before-artifact-defaults.json'
+        if not backup.exists():
+            atomic_json(backup, cfg)
+        atomic_json(node.config_path, with_artifacts)
+        cfg = with_artifacts
+        log.info('enabled receipt-bound file workers for paired node; explicit settings preserved')
     try:
         wire_requesters(node, cfg)
     except (OSError, ValueError) as e:
@@ -516,6 +539,9 @@ def cmd_serve(args):
 
 def cmd_supervise(args):
     """Windows login startup runs once; this keeps `serve` running and restarts it after a crash."""
+    from .owner_maintenance import HOLD, held_serve
+    if (Path(args.data_dir) / 'taskd' / HOLD).exists():
+        return held_serve(Path(args.data_dir) / 'taskd')
     node = Node(args.data_dir, args.anet)
     lock = SingleInstance(node.root / 'supervise.lock')
     if not lock.acquire():

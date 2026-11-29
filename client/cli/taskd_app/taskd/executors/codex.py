@@ -15,7 +15,7 @@ import tempfile
 
 from ..activity import emit_step
 from ..platform import proc
-from .base import ExecResult, Executor, classify_auto_effort
+from .base import ExecResult, Executor
 
 SANDBOXES = ('read-only', 'workspace-write', 'danger-full-access')
 REASONING_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
@@ -38,51 +38,36 @@ def _parse_codex_event(line, usage_box, resumed=False, turn_done=None, last_msg=
     if etype == 'thread.started':
         emit_step('session', '已复用原生会话' if resumed else '已建立执行会话')
     elif etype == 'turn.started':
-        emit_step('thinking', '正在分析任务意图与上下文')
+        emit_step('thinking', '正在分析任务')
     elif etype == 'turn.completed':
         if turn_done is not None:
             turn_done[0] = True
         usage = ev.get('usage')
         if isinstance(usage, dict):
             usage_box.update({k: usage[k] for k in ('input_tokens', 'cached_input_tokens', 'output_tokens') if isinstance(usage.get(k), int)})
-    elif etype in ('item.started', 'item.updated', 'item.completed'):
+    elif etype in ('item.started', 'item.completed'):
         item = ev.get('item') or {}
         itype = item.get('type') or ''
         if itype == 'command_execution':
             cmd = item.get('command') or ''
-            if etype == 'item.updated':
-                agg = str(item.get('aggregated_output') or '').strip()
-                if agg:
-                    tail = [ln.strip() for ln in agg.splitlines() if ln.strip()]
-                    if tail:
-                        emit_step('command', '命令运行中 · 实时输出', tail[-1][:110])
-            else:
-                label = '命令执行完成' if etype == 'item.completed' else '正在执行命令'
-                emit_step('command', label, cmd)
+            label = '命令执行完成' if etype == 'item.completed' else '正在执行命令'
+            emit_step('command', label, cmd)
         elif itype == 'file_change':
             changes = item.get('changes') or []
             paths = [c.get('path', '') for c in changes if isinstance(c, dict) and c.get('path')]
-            label = '文件修改完成' if etype == 'item.completed' else '正在修改文件'
-            emit_step('file_edit', label, ', '.join(paths[:3]))
+            emit_step('file_edit', '正在修改文件', ', '.join(paths[:3]))
         elif itype in ('mcp_tool_call', 'tool_call'):
             tool = item.get('tool') or item.get('name') or ''
-            label = '工具调用完成' if etype == 'item.completed' else '正在调用工具'
-            emit_step('tool_call', label, tool)
+            emit_step('tool_call', '正在调用工具', tool)
         elif itype == 'reasoning':
-            text = (item.get('text') or '').strip()
-            if text:
-                headline = text.splitlines()[0].strip('*# ')[:110]
-                emit_step('thinking', '正在思考推理', headline or text[:110])
-            elif etype == 'item.started':
-                emit_step('thinking', '正在深度思考推理', '梳理执行路径与回答要点…')
+            text = item.get('text') or ''
+            emit_step('thinking', '正在思考推理', text)
         elif itype == 'agent_message':
             text = item.get('text') or ''
             if text:
                 if etype == 'item.completed' and last_msg is not None:
                     last_msg[0] = text
                 emit_step('streaming', '正在整理回复', preview=text[-360:])
-            elif etype == 'item.started':
-                emit_step('streaming', '正在生成答复内容…')
 
 
 def thread_id(events):
@@ -316,14 +301,7 @@ class CodexExecutor(Executor):
 
     def run(self, prompt, *, work_dir, timeout, schema=None, session=None, mode='task',
             images=(), cancel=None, model_override=None, reasoning_effort=None):
-        auto_picked = False
-        if reasoning_effort == 'auto':
-            eff = classify_auto_effort(prompt, has_files=bool(images), allowed=REASONING_EFFORTS)
-            auto_picked = True
-        elif reasoning_effort in REASONING_EFFORTS:
-            eff = reasoning_effort
-        else:
-            eff = self.reasoning_effort or 'medium'
+        eff = reasoning_effort if reasoning_effort in REASONING_EFFORTS else (self.reasoning_effort or 'medium')
         chosen_model = self._resolve_model(model_override) or self._inspect_home().get('default_model')
         with tempfile.TemporaryDirectory(prefix='taskd-codex-') as tmp:
             tmp = Path(tmp)
@@ -334,10 +312,8 @@ class CodexExecutor(Executor):
                 schema_file.write_text(json.dumps(schema), encoding='utf-8')
             argv = self.argv(work_dir=work_dir, out_file=out_file, schema_file=schema_file,
                              session=session if mode == 'task' else None, mode=mode, images=images,
-                             model_override=model_override, reasoning_effort=eff)
+                             model_override=model_override, reasoning_effort=reasoning_effort)
             usage_box = {}
-            if auto_picked:
-                usage_box['auto_effort'] = True
             turn_done = [False]
             last_msg = ['']
             resumed = bool(session if mode == 'task' else None)

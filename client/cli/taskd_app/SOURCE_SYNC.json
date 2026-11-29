@@ -1,0 +1,97 @@
+{
+  "schema": "taskd-public-source-sync/1",
+  "reason": "Retain the already installed taskd 1.9.6 when rebuilding the source repository. No private node state is included.",
+  "source_desktop_release": "0.3.0-preview.12",
+  "source_code_archive_sha256": "840a50103739467ad489b8647ea84a525d5856e2abf2e3060c00ed917f8c701b",
+  "taskd_version": "1.9.6",
+  "files": [
+    {
+      "path": "taskd/cli.py",
+      "sha256": "a415071ab48f23bfb29f78ab6ac0dc3eaefad421ce7eb791e3468e023afd6ca7"
+    },
+    {
+      "path": "taskd/engine.py",
+      "sha256": "87de01284105f960abc13624f5283bd38da84ca97548730ea29c7205132bc48d"
+    },
+    {
+      "path": "taskd/executors/base.py",
+      "sha256": "3393f78205c90c8b5c093267b190863bec2508d7eae73c8b16f342c03f2f095c"
+    },
+    {
+      "path": "taskd/executors/claude_cli.py",
+      "sha256": "825838b1803f92b5be0a7ebcfb54b634da052c3a3ddd2e520b1823bb95259400"
+    },
+    {
+      "path": "taskd/executors/codex.py",
+      "sha256": "aa5e290d7fb4a90c875059619520f80d18177c954dbe9c416c88aa318ea2a969"
+    },
+    {
+      "path": "taskd/executors/native_codex.py",
+      "sha256": "c9a5dd7ef58f00d77b83bbc4b32da5077fc23dc415d6a82e96966d75c8cdfb45"
+    },
+    {
+      "path": "taskd/native.py",
+      "sha256": "f13320cbea4edf8f9e1bbbd05d3006a6def19f2993bfc0d3e958600df0c3caed"
+    },
+    {
+      "path": "taskd/owner_input.py",
+      "sha256": "7a11caa3f5a2478c270feab1245d1d60bfa61de2b1007d90ddd1907e82d008ef"
+    },
+    {
+      "path": "taskd/protocol.py",
+      "sha256": "664bd6ec7bf3c594f20acb5dd2bb9020e18a4141a5ea9a32245b1b64e82414c5"
+    },
+    {
+      "path": "taskd/quick.py",
+      "sha256": "fb75da1f42c2c234968738bfd613107b72b9697dbbacf7f1f437189d9a6c1eee"
+    },
+    {
+      "path": "taskd/quick_durable.py",
+      "sha256": "988f813f40e51cd64235a221f3abcf2e26c8d32e36beea3823643b4355afa4a1"
+    },
+    {
+      "path": "taskd/relay.py",
+      "sha256": "18ef9a91b3fbc866e51b570381c837bc2937807f365bfb377308b7ee8f58e7d7"
+    },
+    {
+      "path": "taskd/requesters/appserver.py",
+      "sha256": "e5d35e5fbd8d931e912eb5d59f0b68a7902c4e6c8e0b7bbd652e883b6a247023"
+    },
+    {
+      "path": "taskd/requesters/codex.py",
+      "sha256": "a1e6bc4e8f5508b70b5622acd0b1afa8f06da30601ad4bb0c097cd90b7711b5b"
+    },
+    {
+      "path": "taskd/service.py",
+      "sha256": "232af35d18b00e85ae551090782ca55eedc8691c53f630ede4b74ea2a39cb156"
+    },
+    {
+      "path": "owned_source_product/registry.py",
+      "sha256": "b7620216ec33ab5a657842b4b5e231e5a616db7938399f5bcb10e3b5a46be460"
+    },
+    {
+      "path": "taskd/artifact_config.py",
+      "sha256": "2b568f507e0000944cc942da8e8108ca9cf5e89df46192337f05d589a13f6e79"
+    },
+    {
+      "path": "taskd/collaboration.py",
+      "sha256": "e46ccef7ef16c6017312a5fa31ca122417e93e9ba927235c3aa993c2b219348b"
+    },
+    {
+      "path": "taskd/owner_maintenance.py",
+      "sha256": "81866b81620b659fc26d258fb419fd2ddac51ac49dee2781abf1d1b184446805"
+    }
+  ],
+  "local_extensions": [
+    {
+      "path": "taskd/executors/base.py",
+      "reason": "Preserve existing zero-token auto effort classifier API",
+      "sha256": "7d6645c9bc46000a48fe60b49b2298f9f76136ec108b14ade1e027348019c042"
+    },
+    {
+      "path": "taskd/quick.py",
+      "reason": "Preserve existing progress metadata and rolling ticker API",
+      "sha256": "163ddd5392b3931fb1a5cf92e92bcbe2f5569b73fed408eb911269f6628e87e5"
+    }
+  ]
+}

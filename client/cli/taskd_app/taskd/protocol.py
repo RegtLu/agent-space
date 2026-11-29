@@ -33,7 +33,7 @@ def a2a_state(state, stop_reason=None):
     raise ValueError('unknown state: %r' % (state,))
 
 
-CONTROL_KINDS = frozenset({'capabilities', 'status', 'approve_plan', 'answer', 'hint', 'cancel', 'revise_plan', 'pause', 'resume', 'reconcile'})
+CONTROL_KINDS = frozenset({'capabilities', 'status', 'approve_plan', 'answer', 'hint', 'cancel', 'revise_plan', 'pause', 'resume', 'reconcile', 'artifact_delivery'})
 CHECK_ID = re.compile(r'^[a-z0-9][a-z0-9_-]{0,39}$')
 TASK_REF = re.compile(r'^[A-Za-z0-9_.:-]{1,200}$')
 
@@ -173,6 +173,10 @@ def normalize_control(obj):
     if kind not in CONTROL_KINDS:
         raise Rejected('unknown_control', 'unknown control message %r' % (kind,))
     text = obj.get('text')
+    if kind == 'artifact_delivery':
+        if set(obj) - {'taskd', 'protocol', 'declaration'} or obj.get('declaration') != ARTIFACT_DELIVERY:
+            raise Rejected('unsupported_artifact_delivery', 'exact receipt-bound artifact declaration required')
+        return {'kind': kind, 'declaration': dict(ARTIFACT_DELIVERY)}
     if kind in ('answer', 'hint'):
         text = _text(text, kind + '.text', required=True)
     if kind == 'revise_plan':
