@@ -75,7 +75,8 @@ def step(engine,tid):
         reconcile_only=t.get('native_reconcile_only',False)
         # Legacy max_steps must not interrupt a healthy native goal.
         remaining_turns=None
-        details=(prompts.UNTRUSTED+'\n'+prompts.task_block(t['spec'],work,t['checks'],t.get('inputs_dir'))+
+        from .collaboration import instructions as authorization_instructions
+        details=(authorization_instructions(engine.config)+'\n'+prompts.UNTRUSTED+'\n'+prompts.task_block(t['spec'],work,t['checks'],t.get('inputs_dir'))+
             '\n'+prompts.resource_rules(t['spec']['resource'])+
             '\nAcceptance is checked independently after you finish. Keep evidence in out/. '
             'Do not weaken checks, rewrite this instruction file, or expand scope. '
@@ -97,7 +98,9 @@ def step(engine,tid):
             t['session']=sid
             t.setdefault('native',{}).update(thread_id=sid,harness=engine.executor.name)
             engine.store.save(t)
+    stop_in_progress = False
     def emit(method,data):
+        nonlocal stop_in_progress
         with engine.store.lock(tid):
             t=engine.store.load(tid)
             t.setdefault('native',{}).update(last_event=method,updated_at=utcnow(),observed_at=time.time())
@@ -109,7 +112,7 @@ def step(engine,tid):
             if method=='turn/started':
                 new_turn=t['native'].get('turn_id')!=data['turn']['id']
                 t['native'].update(turn_id=data['turn']['id'],turn_status='inProgress',
-                    iteration=t['native'].get('iteration',0)+int(new_turn),stop_requested=False)
+                    iteration=t['native'].get('iteration',0)+int(new_turn),stop_requested=stop_in_progress)
                 t['native'].pop('retry',None);t['native'].pop('stop',None);t['native'].pop('error',None)
             if method in ('error','turn/completed'):
                 payload = data if method=='error' else data.get('turn',{})
@@ -123,6 +126,7 @@ def step(engine,tid):
                         if method=='turn/completed' and payload.get('status')=='failed':failure['will_retry']=False
                         t['native']['error']=failure
             if method=='native/stopping':
+                stop_in_progress = True
                 t['native']['stop_requested']=True;t['native'].pop('stop',None)
             if method in ('item/completed','item/commandExecution/outputDelta'):
                 t['native'].pop('retry',None)

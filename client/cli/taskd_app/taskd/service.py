@@ -20,7 +20,7 @@ from .platform.locks import SingleInstance
 from .platform.proc import start_detached
 from .store import atomic_json, read_json, safe_name, utcnow
 
-VERSION = '1.9.4'
+VERSION = '1.9.6'
 TERMINAL = {'completed', 'failed', 'canceled', 'rejected'}
 
 
@@ -37,6 +37,7 @@ class ProviderLoop:
         self.rejected = set(read_json(self.rejected_path, []) or [])
         self.queries_path = store.root / 'queries.json'
         self.queries = dict(read_json(self.queries_path, {}) or {})
+        self.input_sync = {}
 
     def _capabilities(self, task_id, peer, message):
         """A node query needs no work record, attachments, planner or executor."""
@@ -143,11 +144,22 @@ class ProviderLoop:
                     self.engine.ended_by_peer(tid, s['state'])
                 continue
             latest = s.get('latest') or {}
-            if latest.get('role') != 'requester':
-                continue
-            if rec and latest.get('id') in rec.get('seen_messages', []):
+            sync = self.input_sync.get(tid)
+            # list_tasks intentionally includes only one history row. A provider
+            # reply can hide requester backlog from that summary. Sync known,
+            # unfinished tasks on startup, sequence changes, and at least every
+            # 30 seconds even when an older node has no message sequence token.
+            due = bool(rec and rec['state'] not in FINAL and (
+                sync is None or s.get('seq') != sync[0] or time.monotonic() - sync[1] >= 30))
+            fresh = latest.get('role') == 'requester' and (
+                not rec or latest.get('id') not in rec.get('seen_messages', []))
+            if not due and not fresh:
                 continue
             full = self.transport.get(tid)
+            if (full.get('id', tid) != tid or full.get('role', 'provider') != 'provider'
+                    or (rec and full.get('peer') != rec.get('peer'))):
+                self.log.warning('inbound task identity mismatch: %s', tid)
+                continue
             mine = [m for m in full['messages'] if m['role'] == 'requester']
             if not mine:
                 continue
@@ -181,6 +193,7 @@ class ProviderLoop:
                 if m.get('files') and inputs:
                     text += '\n\n(files from the requester are in %s)' % inputs
                 self.engine.intake_message(tid, m['id'], text)
+            self.input_sync[tid] = (s.get('seq'), time.monotonic())
 
 
 class Guard:
@@ -248,11 +261,11 @@ class Daemon:
         self.restart_requested = False
         inputs = Path(config['work_dir']) / 'taskd-inputs'
         self.quick = QuickResponder(engine.executor, transport, engine.store, engine.work_dir, config, inputs, self.log,
-                                    accepts_peer=engine.accepts_peer, resources=engine.resources, stopping=self.stop, admission=self.admission) if engine else None
+                                    accepts_peer=engine.accepts_peer, resources=engine.resources, stopping=self.stop, admission=self.admission,owner_inputs=engine.owner_inputs) if engine else None
         self.provider = ProviderLoop(engine, transport, engine.store, inputs, self.log, self.quick) if engine else None
         self.bindings = BindingService(self.root, relay,owned_sources=owned_sources,harness_sources=harness_sources) if relay else None
         self.owner_input_endpoint=None
-        if engine and getattr(engine,'owner_inputs',None) is not None:
+        if os.name=='nt' and engine and getattr(engine,'owner_inputs',None) is not None:
             from .owner_input import OwnerInputEndpoint
             self.owner_input_endpoint=OwnerInputEndpoint(engine.owner_inputs)
         from .delivery_scheduler import DeliveryScheduler
@@ -284,6 +297,26 @@ class Daemon:
         with self.admission.lock:
             with self.delivery_gate:
                 self.admission.set_hold(on)
+
+    def enter_maintenance(self, timeout=30):
+        """Hold admission, drain writers and require durable native stop evidence.
+
+        Timeout leaves admission held. The caller must not swap files or release
+        daemon.lock after a failed drain. Re-entry retries the same workers.
+        """
+        deadline = time.monotonic() + max(0, timeout)
+        self.set_hold(True)
+        if self.quick:
+            with self.quick.lock:
+                for event in self.quick.cancel_events.values():
+                    event.set()
+        if self.engine:
+            self.engine.shutdown(timeout=max(0, deadline - time.monotonic()))
+        while not self.is_idle():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('maintenance requires stopped workers and durable native idle proof')
+            time.sleep(min(.05, max(0, deadline - time.monotonic())))
+        return True
 
     def request_restart(self):
         self.restart_requested = True
@@ -445,13 +478,20 @@ class Daemon:
             if local_bus is not None:
                 local_bus.stop()
             if self.owner_input_endpoint:self.owner_input_endpoint.close()
+            elif self.engine and getattr(self.engine,'owner_inputs',None) is not None:self.engine.owner_inputs.close()
             self.drain_delivery()
             if self.quick:
                 with self.quick.lock:
                     for event in self.quick.cancel_events.values():
                         event.set()
-            if self.engine:
-                self.engine.shutdown()
+            # Never exit/release daemon.lock with an owned writer or unknown
+            # native stop. Keep retrying under held admission on timeout.
+            while True:
+                try:
+                    self.enter_maintenance(timeout=30)
+                    break
+                except TimeoutError as error:
+                    self.log.error('shutdown held: %s', error)
             if self.artifacts:self.artifacts.close()
             if self.inline_receipts:self.inline_receipts.close()
             self.transport.close()

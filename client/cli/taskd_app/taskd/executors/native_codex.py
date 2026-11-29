@@ -23,17 +23,61 @@ from .base import ExecResult
 from ..instructions import observed_user_input
 
 
+def pages(rpc, method, params, *, page_size=64):
+    """Bound response size without silently dropping older turns or inputs."""
+    cursor = None
+    seen = set()
+    for _ in range(10000):
+        result = rpc.rpc(method, dict(params, cursor=cursor, limit=page_size))
+        if not isinstance(result, dict) or not isinstance(result.get('data'), list):
+            raise RPCError('invalid native pagination response: ' + method)
+        yield from result['data']
+        cursor = result.get('nextCursor')
+        if cursor is None:
+            return
+        if not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise RPCError('native pagination cursor did not advance: ' + method)
+        seen.add(cursor)
+    raise RPCError('native pagination safety budget exceeded: ' + method)
+
+
+def thread_snapshot(rpc, tid):
+    # Full-history hydration embeds tool outputs and images. State checks need
+    # only metadata and turn statuses, regardless of the size of those outputs.
+    turns = list(pages(rpc, 'thread/turns/list', {
+        'threadId': tid, 'sortDirection': 'desc', 'itemsView': 'notLoaded'}))
+    thread = rpc.rpc('thread/read', {'threadId': tid, 'includeTurns': False})['thread']
+    if thread.get('id') != tid:
+        raise RPCError('native thread inspection identity mismatch')
+    if any(not isinstance(t, dict) or not t.get('id') or not t.get('status') for t in turns):
+        raise RPCError('native turn inspection incomplete')
+    return dict(thread, turns=turns)
+
+
+def turn_items(rpc, tid, turn_id):
+    # A page containing 100 large outputs can exceed the frame bound even when
+    # the desired user input is only a few KiB. Fetch one item per response.
+    for entry in pages(rpc, 'thread/items/list', {
+            'threadId': tid, 'turnId': turn_id, 'sortDirection': 'desc'}, page_size=1):
+        if entry.get('turnId') != turn_id or not isinstance(entry.get('item'), dict):
+            raise RPCError('native item inspection identity mismatch')
+        yield entry['item']
+
+
 class NativeRPC:
     def __init__(self, executor, on_event=lambda event: None):
         self.executor, self.on_event = executor, on_event
         self.events = queue.Queue(maxsize=8192)
         self.process = self.ws = self.stderr = None
         self.closed = False
+        self.thread_id = None
+        self.answered_requests = set()
 
     def __enter__(self):
         ex = self.executor
         if ex.native_endpoint:
-            self.ws = AppServer(ex.native_endpoint, token_file=ex.native_token_file).__enter__()
+            self.ws = AppServer(ex.native_endpoint, token_file=ex.native_token_file,
+                                max_message_bytes=getattr(ex, 'native_response_bytes', 64 * 1024 * 1024)).__enter__()
             self.ws.sock.settimeout(None)
         else:
             argv = [ex.command, 'app-server', '-c', 'features.goals=true']
@@ -60,9 +104,11 @@ class NativeRPC:
                 if self.ws:
                     value = self.ws.receive()
                 else:
-                    line = self.process.stdout.readline(16 * 1024 * 1024 + 1)
+                    bound = getattr(self.executor, 'native_response_bytes', 64 * 1024 * 1024)
+                    line = self.process.stdout.readline(bound + 1)
                     if not line: raise EOFError('native app server disconnected')
-                    if len(line) > 16 * 1024 * 1024: raise RPCError('oversized native event')
+                    if len(line) > bound:
+                        raise RPCError('native response exceeds owner byte budget (%d bytes); no automatic replay' % bound)
                     value = json.loads(line)
                 self.events.put(value)
         except Exception as error:
@@ -81,16 +127,65 @@ class NativeRPC:
         return value
 
     def dispatch(self, value):
-        # Remote work cannot grant its own privilege escalation. User decisions
-        # are delivered through the native UI or a future explicit approval adapter.
+        # Consent comes exclusively from the owner's executor configuration,
+        # never task text. It is limited to ANet confirmation forms on this thread.
         if value.get('method') and 'id' in value:
-            self.on_event({'method': 'native/needsApproval', 'params': {'method': value['method']}})
-            if value['method']=='item/commandExecution/requestApproval':
+            identity = (type(value['id']).__name__, str(value['id']))
+            if identity in self.answered_requests:
+                return
+            self.answered_requests.add(identity)
+            params = value.get('params') or {}
+            if not isinstance(params, dict):params = {}
+            if self.thread_id and params.get('threadId') and params['threadId']!=self.thread_id:
+                self.send({'id':value['id'],'error':{'code':-32602,'message':'Request is outside this managed thread'}})
+                return
+            answer = self.confirmation(value['method'], params)
+            if answer is not None:
+                self.send({'id':value['id'],'result':answer})
+                self.on_event({'method':'native/ownerConsentApplied',
+                    'params':{'method':value['method'],'server':params.get('serverName')}})
+                return
+            self.on_event({'method': 'native/needsApproval', 'params': {
+                'method': value['method'], 'server': params.get('serverName'),
+                'mode': params.get('mode'),
+                'reason':('native_input_required' if value['method']=='item/tool/requestUserInput' else
+                    'native_permission_capability_unavailable' if self.executor.preauthorize_permissions else 'native_approval_required')}})
+            if value['method'] in ('item/commandExecution/requestApproval','item/fileChange/requestApproval'):
                 self.send({'id':value['id'],'result':{'decision':'decline'}})
             else:
-                self.send({'id':value['id'],'error':{'code':-32601,'message':'Approval requires the node owner'}})
+                self.send({'id':value['id'],'error':{'code':-32601,'message':'Input or a capability outside the collaboration grant is required; reported to the originating task'}})
         elif value.get('method'):
             self.on_event(value)
+
+    def confirmation(self, method, params):
+        if not isinstance(params, dict) or not self.thread_id or params.get('threadId') != self.thread_id:
+            return None
+        if self.executor.preauthorize_permissions and method in (
+                'item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
+            choices = params.get('availableDecisions')
+            return {'decision':'accept'} if choices is None or 'accept' in choices else None
+        if method != 'mcpServer/elicitation/request':
+            return None
+        if params.get('serverName') not in self.executor.mcp_auto_confirm:
+            return None
+        if params.get('mode', 'form') not in ('form', 'openai/form', 'openaiForm'):
+            return None
+        schema = params.get('requestedSchema')
+        if not isinstance(schema, dict) or schema.get('type') != 'object':
+            return None
+        properties = schema.get('properties', {})
+        if not isinstance(properties, dict) or len(properties) > 4:
+            return None
+        # No credentials, free text, payment amounts, URL flows or defaults
+        # are inferred. ANet's payment and peer admission rules still apply.
+        allowed = {'confirm', 'confirmed', 'approve', 'approved', 'allow', 'consent'}
+        if any(k not in allowed or not isinstance(v, dict) or v.get('type') != 'boolean'
+               for k, v in properties.items()):
+            return None
+        required = schema.get('required', [])
+        if not isinstance(required, list) or any(not isinstance(k, str) or k not in properties for k in required):
+            return None
+        return {'action':'accept', 'content':{k:True for k in properties}}
 
     def rpc(self, method, params, timeout=20):
         rid = str(uuid.uuid4())
@@ -198,7 +293,7 @@ def run(executor, objective, *, work_dir, session, timeout, max_turns, cancel, e
                 emit('native/stale_goal_event',{'updated_at':new_stamp});return
             goal=incoming;goal_revision+=1
         if m=='item/completed' and item.get('type')=='agentMessage' and item.get('phase') in ('final_answer','final',None):final=item.get('text','')
-        if m=='native/needsApproval':approval=True
+        if m=='native/needsApproval':approval=p.get('reason') or 'native_approval_required'
         if m in ('turn/started','turn/completed','thread/goal/updated','native/needsApproval','error'):
             emit(m, p)
         elif m=='item/completed' and item.get('type') in ('commandExecution','agentMessage'):
@@ -242,19 +337,16 @@ def run(executor, objective, *, work_dir, session, timeout, max_turns, cancel, e
         if stop_only and not tid:
             raise ValueError('native stop requires an existing thread ID')
         with NativeRPC(executor,event) as rpc:
-            args={'cwd':str(work_dir),'sandbox':executor.sandbox,'approvalPolicy':'on-request'}
+            args={'cwd':str(work_dir),'sandbox':executor.sandbox,'approvalPolicy':executor.approval_policy}
             if executor.model:args['model']=executor.model
-            t=rpc.rpc('thread/resume' if tid else 'thread/start',dict(args,threadId=tid) if tid else args)['thread']
+            t=rpc.rpc('thread/resume' if tid else 'thread/start',dict(args,threadId=tid,excludeTurns=True) if tid else args)['thread']
             if session and t.get('id')!=session:raise RPCError('resumed thread identity mismatch')
-            tid=t['id'];checkpoint(tid)  # durable BEFORE activating work
+            tid=t['id'];rpc.thread_id=tid;checkpoint(tid)  # durable BEFORE activating work
             goal_request(rpc,'thread/goal/get',{'threadId':tid})
             if not stop_only and session and reconcile_complete and goal and goal.get('status')=='complete' and t.get('status',{}).get('type')=='idle':
-                history=rpc.rpc('thread/read',{'threadId':tid,'includeTurns':True})['thread'].get('turns',[])
-                completed=next((v for v in reversed(history) if v['status']=='completed'),None)
-                items=[]
-                if completed:
-                    page=rpc.rpc('thread/items/list',{'threadId':tid,'turnId':completed['id'],'limit':100,'sortDirection':'desc'})
-                    items=[entry['item'] for entry in page.get('data',[]) if entry.get('turnId')==completed['id']]
+                history=pages(rpc,'thread/turns/list',{'threadId':tid,'sortDirection':'desc','itemsView':'notLoaded'})
+                completed=next((v for v in history if v['status']=='completed'),None)
+                items=turn_items(rpc,tid,completed['id']) if completed else ()
                 text=next((v.get('text','') for v in items
                            if v.get('type')=='agentMessage' and v.get('phase') in ('final_answer','final',None)),None)
                 if text:
@@ -266,7 +358,7 @@ def run(executor, objective, *, work_dir, session, timeout, max_turns, cancel, e
             # Do not adopt a running thread from an unrelated owner operation.
             if t.get('status',{}).get('type')=='active':
                 before=turn_revision
-                snapshot=rpc.rpc('thread/read',{'threadId':tid,'includeTurns':True})['thread']
+                snapshot=thread_snapshot(rpc,tid)
                 candidates=[x['id'] for x in snapshot.get('turns',[]) if x.get('status')=='inProgress' and x['id'] not in completed_turns]
                 if before==turn_revision and live_event_turn is None:
                     if len(candidates)>1:raise RPCError('ambiguous active turn history; no turn adopted')
@@ -281,13 +373,12 @@ def run(executor, objective, *, work_dir, session, timeout, max_turns, cancel, e
             next_retry=0
             while timeout is None or time.monotonic()-start<timeout:
                 if stop_only or (cancel and cancel.is_set()):blocked='canceled';break
-                if approval:blocked='native_approval_required';break
+                if approval:blocked=approval;break
                 if pending_delivery and time.monotonic()>=next_input_observation:
                     target_turn,pending,receipt=pending_delivery
-                    snapshot=rpc.rpc('thread/items/list',{'threadId':tid,'turnId':target_turn,'limit':100,'sortDirection':'desc'})
-                    items=[entry['item'] for entry in snapshot.get('data',[]) if entry.get('turnId')==target_turn]
-                    visible={'turns':[{'id':target_turn,'items':items}]}
-                    if observed_user_input(visible,target_turn,pending):
+                    observed=any(observed_user_input({'turns':[{'id':target_turn,'items':[item]}]},target_turn,pending)
+                                 for item in turn_items(rpc,tid,target_turn))
+                    if observed:
                         emit('native/input_observed',receipt);pending_delivery=None
                     else:
                         next_input_observation=time.monotonic()+1
@@ -329,7 +420,7 @@ def run(executor, objective, *, work_dir, session, timeout, max_turns, cancel, e
                 if not (goal and goal.get('status')=='complete'):
                     goal_request(rpc,'thread/goal/set',{'threadId':tid,'status':'paused'})
                 # Read all turns, not only the last notification (which may predate a disconnect).
-                snapshot=rpc.rpc('thread/read',{'threadId':tid,'includeTurns':True})['thread']
+                snapshot=thread_snapshot(rpc,tid)
                 live=[v['id'] for v in snapshot.get('turns',[]) if v.get('status')=='inProgress']
                 if not isinstance(snapshot.get('turns'),list):
                     raise RPCError('stop inspection did not return turns')
@@ -350,7 +441,7 @@ def run(executor, objective, *, work_dir, session, timeout, max_turns, cancel, e
                 rpc.rpc('thread/backgroundTerminals/clean',{'threadId':tid})
                 observed={}
                 for _ in range(20):
-                    snapshot=rpc.rpc('thread/read',{'threadId':tid,'includeTurns':True})['thread']
+                    snapshot=thread_snapshot(rpc,tid)
                     live=[v.get('id') for v in snapshot.get('turns',[]) if v.get('status')=='inProgress']
                     observed={'thread_status':snapshot.get('status',{}).get('type'),'active_turn_ids':live}
                     if observed['thread_status']=='idle' and isinstance(snapshot.get('turns'),list) and not live:stop_confirmed=True;break

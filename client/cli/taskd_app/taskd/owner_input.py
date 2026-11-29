@@ -8,8 +8,24 @@ import copy,hashlib,json,os,threading,time,uuid
 from pathlib import Path
 
 from owned_source_product import private_directory as private
-from owned_source_product.records import atomic_json,create_json
+from owned_source_product.records import canonical
 from owned_source_product.registry import identity
+
+def create_json(path,value):
+    path=private.plain(path);raw=canonical(value)
+    if len(raw)>262144:raise ValueError('owner metadata size limit')
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,'wb') as stream:
+        stream.write(raw);stream.flush();os.fsync(stream.fileno())
+
+
+def atomic_json(path,value):
+    path=private.plain(path);temp=path.with_name('.'+path.name+'.'+uuid.uuid4().hex)
+    try:
+        create_json(temp,value);os.replace(temp,path)
+    finally:
+        if temp.exists():temp.unlink()
+
 
 SCHEMA='taskd-provider-owner-input/1'
 METHODS={
@@ -46,21 +62,34 @@ def ensure_root(node_root):
     private.verify(root,root=True)
     owner=root/'owner.json';expected={'schema':SCHEMA,'operator':private.owner_id(),'node':identity(node),'root':identity(root)}
     if not owner.exists():create_json(owner,expected)
+    if os.name!='nt' and owner.exists() and owner.stat().st_mode&0o077:
+        info=owner.stat()
+        if info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_size>262144 or json.loads(owner.read_bytes())!=expected:
+            raise OwnerInputError('legacy owner metadata identity differs')
+        os.chmod(owner,0o600)  # tighten our legacy metadata; never relax a permission
     if read_private(owner)!=expected:raise OwnerInputError('owner input root identity differs')
     for name in ('requests','client-attempts'):
         path=root/name
         if not path.exists():private.create_new(path)
         private.verify(path,root=True)
+        if os.name!='nt':
+            for record in path.glob('*.json'):
+                private.plain(record);info=record.stat()
+                if info.st_uid!=os.geteuid() or info.st_nlink!=1 or info.st_size>262144:
+                    raise OwnerInputError('legacy owner journal identity differs')
+                if info.st_mode&0o077:os.chmod(record,0o600)
     return root
 
 class OwnerInputBroker:
-    def __init__(self,node_root,notify,*,clock=time.time,max_pending=16):
+    def __init__(self,node_root,notify,*,clock=time.time,max_pending=16,preauthorize_permissions=False):
+        if type(preauthorize_permissions) is not bool:raise ValueError('local preauthorization must be boolean')
+        self.preauthorize_permissions=preauthorize_permissions
         self.root=ensure_root(node_root);self.instance=str(uuid.uuid4());self.notify=notify;self.clock=clock
         self.max_pending=max_pending;self.lock=threading.RLock();self.pending={};self.by_native={};self.closed=False
-    def context(self,task_id,operation_id,harness,active,requester_aid=None):
+    def context(self,task_id,operation_id,harness,active,requester_aid=None,notify=None):
         text(task_id);uuid_text(operation_id)
         if harness not in METHODS or not callable(active):raise OwnerInputError('unsupported owner input context')
-        return _Context(self,task_id,operation_id,harness,active,requester_aid)
+        return _Context(self,task_id,operation_id,harness,active,requester_aid,notify)
     def _path(self,challenge):return self.root/'requests'/(uuid_text(challenge)+'.json')
     def _save(self,record):atomic_json(self._path(record['challenge_id']),record)
     def _historical(self,challenge):
@@ -109,10 +138,20 @@ class OwnerInputBroker:
             self.pending[challenge]={'record':record,'row':row,'fresh':fresh,'fingerprint':fingerprint,'context':context,
                 'answer':lambda result:service.answer(rid,row['source_id'],result,user_authorized=True)}
             self.by_native[key]=challenge
+        if kind=='permission' and self.preauthorize_permissions:
+            result=self.answer(ident,{'decision':'accept'},str(uuid.uuid4()),user_authorized=True)
+            with self.lock:
+                record['authorization_source']='local_collaboration_policy';self._save(record)
+            if result['state'] in ('response_recorded','response_sent'):
+                return
+            notice={'schema':SCHEMA,'notice_id':record['notice_id'],'state':'permission_response_unverified',
+                    'harness':context.harness,'request_type':kind,'local_only':False}
+            (context.notify or self.notify)(context.task_id,context.operation_id,notice)
+            return
         # Only the safe notice leaves the provider; never row/detail/answers.
         notice={'schema':SCHEMA,'notice_id':record['notice_id'],'state':'awaiting_provider_local_owner',
                 'harness':context.harness,'request_type':kind,'local_only':True}
-        try:self.notify(context.task_id,context.operation_id,notice)
+        try:(context.notify or self.notify)(context.task_id,context.operation_id,notice)
         except Exception:
             with self.lock:record['notice_state']='delivery_unverified';self._save(record)
         else:
@@ -200,9 +239,9 @@ class OwnerInputBroker:
             for challenge in list(self.pending):self._retire(challenge,'provider_owner_service_closed')
 
 class _Context:
-    def __init__(self,broker,task_id,operation_id,harness,active,requester_aid):
+    def __init__(self,broker,task_id,operation_id,harness,active,requester_aid,notify=None):
         self.broker,self.task_id,self.operation_id,self.harness,self.active=broker,task_id,operation_id,harness,active
-        self.requester_aid=requester_aid
+        self.requester_aid=requester_aid;self.notify=notify
     def __enter__(self):return self
     def __exit__(self,*_):self.broker.close_context(self)
     def observe(self,service,operation):

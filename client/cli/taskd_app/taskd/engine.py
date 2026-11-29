@@ -64,13 +64,16 @@ class Engine:
         self.provider_consumers = set()
         self.resources = Resources(capacity(config))
         self.owner_inputs=None
+        from .collaboration import preauthorized
+        owner_consent=preauthorized(config)
         owner_config=config.get('provider_owner_input',{'enabled':False})
+        if owner_consent and getattr(executor,'owner_input_supported',False):owner_config={'enabled':True}
         if (not isinstance(owner_config,dict) or set(owner_config)-{'enabled'} or type(owner_config.get('enabled',False)) is not bool):
             raise ValueError('invalid provider local owner input configuration')
         if owner_config.get('enabled') is True:
             if not getattr(executor,'owner_input_supported',False):raise ValueError('local owner input requires an SDK provider executor')
             from .owner_input import OwnerInputBroker
-            self.owner_inputs=OwnerInputBroker(store.root.parent,self._notify_owner_input)
+            self.owner_inputs=OwnerInputBroker(store.root.parent,self._notify_owner_input,preauthorize_permissions=owner_consent)
 
     def task_work_dir(self, task):
         # Persisted legacy tasks retain their original directory and share a workspace lock.
@@ -95,9 +98,10 @@ class Engine:
             task=self.store.load(task_id)
             if not task or (task.get('provider_step_intent') or {}).get('operation_id')!=operation_id:return
             # This is a bounded notice, never the native question/tool parameters.
-            self.send(task,'Windows execution reported a request for its LOCAL owner. Remote answer/hint cannot approve it. '
-                'The Windows operator can inspect taskd owner-input list/show; current local pending state is authoritative.',
-                state='working',owner_input=notice)
+            message=('A preauthorized tool response could not be confirmed. The original operation is preserved; no permission retry was sent.'
+                if notice.get('state')=='permission_response_unverified' else
+                'The executor needs additional input. Its request was reported to the originating task; it is not an additional collaboration authorization.')
+            self.send(task,message,state='working',owner_input=notice)
             self.store.log(task_id,'provider_local_owner_notice',notice_id=notice['notice_id'],harness=notice['harness'],request_type=notice['request_type'])
             self.store.save(task)
 
@@ -119,6 +123,9 @@ class Engine:
                'heartbeat_at': task.get('heartbeat_at')}
         env['delivery'] = facts.delivery_view(task.get('delivery'), task['state'])
         env['provider'] = self._provider_view(task)
+        if self.artifacts is not None:
+            env['artifact_negotiation'] = 'receipt-bound/1'
+            env['artifact_delivery'] = task['spec'].get('artifact_delivery')
         if task.get('external_delivery') is not None:
             env['external_delivery'] = task['external_delivery']
         if task.get('file_delivery') is not None:env['file_delivery']=task['file_delivery']
@@ -244,13 +251,30 @@ class Engine:
         return self.admission.run(self._reconcile_native_stop, task_id, peer, request_id)
 
     def _reconcile_native_stop(self, task_id, peer, request_id):
-        """Queue stop-only reconciliation for an already closed transport task."""
+        """Queue stop-only reconciliation for a closed or checkpointed unknown task."""
         with self.store.lock(task_id):
             task = self.store.load(task_id)
             if not self.accepts_peer(peer) or not task or task.get('peer') != peer:
                 return 'task_unavailable'
-            if not native.is_native(task) or task.get('stop_reason') != 'ended_by_requester':
+            if native.is_native(task) and task.get('native_reconcile_request') == request_id:
+                return 'already_requested'
+            # An actual disconnected worker can checkpoint an open transport task
+            # as unknown. Reconcile that existing session without activating work.
+            unknown_open = (task.get('stop_reason') is None
+                            and task.get('state') == 'blocked'
+                            and task.get('native_quarantine') is True
+                            and not task.get('step_in_progress')
+                            and str(task.get('block_reason') or '').startswith(
+                                ('native_outcome_unknown:', 'native_stop_unconfirmed')))
+            if not native.is_native(task) or not (
+                    task.get('stop_reason') == 'ended_by_requester' or unknown_open):
                 return 'not_eligible'
+            worker = self.workers.get(task_id)
+            if worker is not None and worker.is_alive():
+                return 'active_worker'
+            observed_thread = (task.get('native') or {}).get('thread_id')
+            if observed_thread and observed_thread != task.get('session'):
+                return 'native_session_mismatch'
             if task.get('native_reconcile_request') == request_id or task.get('state') in ACTIVE:
                 return 'already_requested'
             if not task.get('native_quarantine'):
@@ -261,6 +285,8 @@ class Engine:
                 return 'native_executor_unavailable'
             task['native_reconcile_request'] = request_id
             task['native_cleanup_only'] = True
+            if unknown_open:
+                task['native_reconcile_only'] = True
             task['native_pause'] = False
             task['flags']['cancel'] = False
             task['state'] = 'running'
@@ -349,7 +375,21 @@ class Engine:
             else:
                 # Plain text answers a pending question, and is a hint otherwise.
                 c = {'kind': 'answer' if task['state'] in WAITING else 'hint', 'text': payload if isinstance(payload, str) else json.dumps(payload)}
-            self.store.log(task_id, 'requester_message', kind=c['kind'], text=(c.get('text') or '')[:2000])
+            self.store.log(task_id, 'requester_message', message_id=message_id, kind=c['kind'], text=(c.get('text') or '')[:2000])
+            if c['kind'] == 'artifact_delivery':
+                # This control arrives through the existing authenticated peer
+                # intake. It cannot resume work or change business acceptance.
+                if task['state'] in FINAL or self.artifacts is None:
+                    self.send(task, 'Artifact negotiation unavailable for this task; no work was restarted.')
+                elif self.artifacts.public_state().get('ready') is not True:
+                    self.send(task, 'Provider artifact queue is not ready; declaration not accepted.')
+                else:
+                    task['spec']['artifact_delivery'] = c['declaration']
+                    self.store.save(task)
+                    self.store.log(task_id, 'artifact_delivery_negotiated', declaration=c['declaration'])
+                    self.send(task, 'Receipt-bound large-file delivery enabled for this same task; execution state unchanged.')
+                self.store.save(task)
+                return
             if task['state'] in FINAL:
                 self.store.save(task)
                 return
@@ -641,11 +681,26 @@ class Engine:
                     self.send(t, '', status_only=True)
                     self.store.save(t)
 
-    def shutdown(self):
-        self.stopping.set()
+    def shutdown(self, timeout=None):
+        """Cancel and join owned workers; a timeout never establishes idle proof.
+
+        No store lock is held while joining: workers must checkpoint stop evidence.
+        Admission must be held by the daemon before entering this barrier.
+        """
+        deadline = None if timeout is None else time.monotonic() + max(0, timeout)
+        with self.guard:
+            self.stopping.set()
+            for ev in self.cancel_events.values():
+                ev.set()
+            workers = list(self.workers.items())
+        for tid, worker in workers:
+            if worker is threading.current_thread():
+                raise RuntimeError('shutdown cannot join its own worker: ' + tid)
+            remaining = None if deadline is None else max(0, deadline - time.monotonic())
+            worker.join(remaining)
+            if worker.is_alive():
+                raise TimeoutError('worker drain unconfirmed: ' + tid)
         if self.owner_inputs:self.owner_inputs.close()
-        for ev in self.cancel_events.values():
-            ev.set()
 
     def _waiting_note(self, tid, scheduling):
         with self.store.lock(tid):
@@ -925,6 +980,9 @@ class Engine:
 
     def _run_exec(self, tid, prompt, schema, session, phase_id, purpose=None,caller_metadata=None):
         """One executor call in task mode, accounted for. Returns (parsed object or None, result)."""
+        from .collaboration import instructions as authorization_instructions
+        policy_instructions=authorization_instructions(self.config)
+        if policy_instructions:prompt=policy_instructions+'\n\n'+prompt
         caller_prompt = prompt
         if not self.executor.caps.get('schema'):
             prompt = prompt + '\n\n' + schema_instructions(schema)

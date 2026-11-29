@@ -17,7 +17,7 @@ import time
 import urllib.parse
 import uuid
 
-LIMIT = 16 * 1024 * 1024
+LIMIT = 64 * 1024 * 1024
 
 
 class RPCError(RuntimeError):
@@ -44,7 +44,10 @@ def rpc_result(message, request_id):
 
 
 class AppServer:
-    def __init__(self, endpoint, timeout=15, token_file=None):
+    def __init__(self, endpoint, timeout=15, token_file=None, max_message_bytes=LIMIT):
+        if type(max_message_bytes) is not int or not 1024 * 1024 <= max_message_bytes <= 256 * 1024 * 1024:
+            raise ValueError('max_message_bytes must be between 1 MiB and 256 MiB')
+        self.max_message_bytes = max_message_bytes
         self.timeout = timeout
         self.sock = None
         self.buffer = bytearray()
@@ -123,7 +126,7 @@ class AppServer:
 
     def _frame(self, data, opcode=1):
         n = len(data)
-        if n > LIMIT:
+        if n > self.max_message_bytes:
             raise RPCError('oversized WebSocket message')
         header = bytes([0x80 | opcode])
         header += bytes([0x80 | n]) if n < 126 else (b'\xfe' + struct.pack('!H', n) if n < 65536 else b'\xff' + struct.pack('!Q', n))
@@ -142,7 +145,7 @@ class AppServer:
                 n = struct.unpack('!H', self._read(2))[0]
             elif n == 127:
                 n = struct.unpack('!Q', self._read(8))[0]
-            if n + len(chunks) > LIMIT or second & 128 or first & 0x70:
+            if n + len(chunks) > self.max_message_bytes or second & 128 or first & 0x70:
                 raise RPCError('invalid or oversized server frame')
             data = self._read(n)
             if opcode == 8:
@@ -174,12 +177,16 @@ class AppServer:
                 self.send({'id': msg['id'], 'error': {'code': -32601, 'message': 'taskd cannot approve requests'}})
         raise TimeoutError('Codex did not acknowledge ' + method)
 
-    def pages(self, method, params, limit=100):
+    def pages(self, method, params, limit=10000, page_size=64):
         cursor = None
+        seen = set()
         for _ in range(limit):
-            out = self.rpc(method, dict(params, cursor=cursor, limit=100))
+            out = self.rpc(method, dict(params, cursor=cursor, limit=page_size))
             yield from out['data']
             cursor = out.get('nextCursor')
-            if not cursor:
+            if cursor is None:
                 return
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise RPCError('Codex pagination cursor did not advance')
+            seen.add(cursor)
         raise RPCError('Codex pagination limit exceeded')

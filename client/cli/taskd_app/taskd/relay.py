@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 
 from . import attachments, messages
-from .protocol import parse_message, parse_status
+from .protocol import parse_message, parse_status, ARTIFACT_DELIVERY
 from .store import private_dir, read_json, safe_name, utcnow
 
 DELIVER = {'needs_user', 'awaiting_approval', 'blocked', 'completed', 'stopped', 'rejected'}
@@ -165,6 +165,44 @@ class Relay:
             except Exception as e:
                 self.log.warning('relay %s: %s', tid, e)
 
+    def negotiate_artifacts(self, rec, full):
+        """Upgrade an existing task only after both local and peer readiness.
+
+        Persist intent before sending. A lost ACK is inspected on this same
+        task, never retried as a new message or a replacement business task.
+        """
+        if (self.artifacts is None or full.get('role') != 'requester'
+                or full.get('peer') != rec.get('peer')
+                or full.get('state') in ('completed', 'failed', 'rejected', 'canceled', 'cancelled')):
+            return
+        peer_envelopes = [parse_status(m.get('text', '')) or {} for m in full['messages']
+                          if m.get('role') == 'provider']
+        peer_envelopes = [e for e in peer_envelopes if e.get('task') == rec['task_id']]
+        if any(e.get('artifact_delivery') == ARTIFACT_DELIVERY for e in peer_envelopes):
+            rec['artifact_negotiation'] = {'state': 'accepted', 'at': utcnow()}
+            self.store.save_tracked(rec)
+            return
+        if (rec.get('artifact_negotiation') or {}).get('state') in ('send_intent', 'sent', 'outcome_unknown', 'accepted'):
+            return
+        if not any(e.get('artifact_negotiation') == 'receipt-bound/1' for e in peer_envelopes):
+            return  # Older peers keep their existing contract; do not send unknown controls.
+        try:
+            if (self.artifacts.public_state().get('ready') is not True
+                    or self.artifacts.node_aid != self.transport.node_aid()):
+                return
+        except Exception:
+            return
+        rec['artifact_negotiation'] = {'state': 'send_intent', 'at': utcnow()}
+        self.store.save_tracked(rec)
+        try:
+            self.transport.send(rec['task_id'], json.dumps({
+                'taskd': 'artifact_delivery', 'declaration': ARTIFACT_DELIVERY}))
+        except Exception:
+            rec['artifact_negotiation'].update(state='outcome_unknown', at=utcnow())
+        else:
+            rec['artifact_negotiation'].update(state='sent', at=utcnow())
+        self.store.save_tracked(rec)
+
     def check(self, rec):
         tid = rec['task_id']
         rec.setdefault('seen', [])
@@ -179,6 +217,7 @@ class Relay:
             if rec.get('last_delivery'):
                 stage(rec, 'session', 'legacy_unverified', error='old delivery has no request/ack/new-turn receipt')
         full = self.transport.get(tid, history=100)
+        self.negotiate_artifacts(rec, full)
         meta = full.get('delivery') or {}
         stage(rec, 'message', meta.get('state') or ('received' if any(m['role'] == 'provider' for m in full['messages']) else 'waiting'),
               transport_state=full['state'], effect_status=meta.get('effect_status'),

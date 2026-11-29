@@ -53,6 +53,13 @@ class SourceContract:
         # script with another build's interpreter or native executable.
         self.policy=primary;self.policies=copy.deepcopy(policies);self.factory=adapter_factory
 
+    def release_allowed(self,startup):
+        # Only ANet's own broker script and the interpreter running it are pinned. The Codex executable is
+        # deliberately not: any working Codex may be used and upgraded freely. Its hash is still recorded in
+        # the startup record and checked against the binding, so a session stays tied to the process it used.
+        return any(startup['script_sha256']==policy['broker_script_sha256']
+            and startup['broker']['exe_sha256']==policy['broker_exe_sha256'] for policy in self.policies)
+
     def preflight(self,key,startup,binding):
         record=self._normalize(key,startup,binding)
         if self.factory is production_factory:
@@ -84,9 +91,7 @@ class SourceContract:
             if process['owner_sid']!=startup['owner_sid'] or not isinstance(process['exe_sha256'],str) or not HASH.fullmatch(process['exe_sha256']):
                 raise ValueError('process_identity_owner_or_hash_invalid')
             if not isinstance(process['exe'],str) or not Path(process['exe']).is_absolute():raise ValueError('process_executable_path_invalid')
-        if not any(startup['script_sha256']==policy['broker_script_sha256']
-            and startup['broker']['exe_sha256']==policy['broker_exe_sha256']
-            and startup['codex']['exe_sha256']==policy['codex_exe_sha256'] for policy in self.policies):
+        if not self.release_allowed(startup):
             raise ValueError('source_release_policy_mismatch')
         if type(binding.get('schema')) is not int or binding.get('schema') not in (1,2) or binding.get('instance')!=instance or any(binding.get(k)!=startup[k] for k in ('broker','codex')):
             raise ValueError('explicit_source_startup_mismatch')
