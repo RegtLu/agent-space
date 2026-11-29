@@ -25,6 +25,15 @@ def copy(src,dst):
  if dst.exists() and dst.stat().st_nlink>1:
   temp=dst.with_name('.'+dst.name+'.build-temp');shutil.copyfile(src,temp);os.replace(temp,dst)
  else:shutil.copyfile(src,dst)
+
+def build_quiet_launchers(payload):
+ """MCP entry points must themselves be GUI-subsystem executables."""
+ target=payload/'frontend/harnesses/bin/anet-local-quiet.exe'
+ target.parent.mkdir(parents=True,exist_ok=True)
+ compiler=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+ subprocess.run([str(compiler),'/nologo','/target:winexe','/optimize+','/utf8output',
+                 '/out:'+str(target),str(ROOT/'src/LocalMcpQuiet.cs')],check=True)
+ copy(target,target.with_name('anet-mcp-quiet.exe'))
 def clean(path):
  path=path.resolve()
  if path.parent!=ROOT or path.name!='payload':raise ValueError('bounded_build_payload_required')
@@ -119,6 +128,7 @@ def main():
     if folder.resolve().parent!=payload.resolve():raise ValueError('bounded_code_group_required')
     shutil.rmtree(folder)
  out.mkdir(exist_ok=True)
+ if not a.runtime_archive_only:build_quiet_launchers(payload)
  desktop=a.desktop_root;backend_code=a.backend_code or ROOT/'backend';front=a.frontend_bin or desktop/'out/ANetDesktop.exe'
  copy(front,payload/'frontend/ANetDesktop.exe');copy(desktop/'backend-manifest.json',payload/'frontend/backend-manifest.json')
  for name in ('install_engine.py','updater.py'):copy(ROOT/name,payload/'frontend/install'/name)

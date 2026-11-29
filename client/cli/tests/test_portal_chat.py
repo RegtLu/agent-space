@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from anet_account import portal_chat
+from anet_account.network import private_folder, write_private
 from anet_setup import __main__ as cli
 from anet_setup.backend import execute
 
@@ -31,15 +32,13 @@ class PortalChatTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
-        (self.root / 'portal').mkdir(mode=0o700)
+        private_folder(self.root / 'portal')
         self.ctx = {'schema': 'anet-desktop-runtime/1', 'anet_root': str(self.root), 'node_root': str(self.root / 'taskd')}
 
     def _write_creds(self, username='admin', token='node-secret-abc'):
         folder = self.root / 'portal'
-        (folder / 'account.json').write_text(json.dumps({'portal': 'https://124.222.173.36:8888', 'username': username}), encoding='utf-8')
-        (folder / 'account.json').chmod(0o600)
-        (folder / 'connection.json').write_text(json.dumps({'portal': 'https://124.222.173.36:8888', 'node_token': token}), encoding='utf-8')
-        (folder / 'connection.json').chmod(0o600)
+        write_private(folder / 'account.json', {'portal': 'https://124.222.173.36:8888', 'username': username})
+        write_private(folder / 'connection.json', {'portal': 'https://124.222.173.36:8888', 'node_token': token})
 
     def test_requires_login_without_crashing(self):
         res = execute({'action': 'portal.graph'}, self.ctx)

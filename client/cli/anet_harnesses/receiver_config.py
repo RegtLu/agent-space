@@ -108,7 +108,7 @@ class Receiver:
             'supported': ['codex', 'claude_code', 'deepseek_harness'],
             'limitations': {'workbuddy': MESSAGES['receiver_workbuddy_unavailable']}})
 
-    def idle(self):
+    def idle(self, *, daemon_stopped=False):
         result = self.client.run_native(['status', '--json'])
         try:
             status = json.loads(result.stdout)
@@ -129,10 +129,18 @@ class Receiver:
             if tasks:
                 raise Conflict('receiver_busy')
         beat = parse(read_bytes(self.task / 'status.json'))
-        if beat and 0 <= time.time() - beat.get('ts', 0) < 60:
+        if not daemon_stopped and beat and 0 <= time.time() - beat.get('ts', 0) < 60:
             counts = beat.get('work', {}).get('counts')
             if not isinstance(counts, dict):
-                raise Conflict('receiver_state_unknown')
+                # Requester-only taskd has no engine, so its heartbeat omits
+                # work entirely. Require both persisted and live state to
+                # explicitly confirm that no executor can be running.
+                cfg = parse(read_bytes(self.config_path))
+                if ('work' not in beat and beat.get('executor', 'unknown') is None
+                        and beat.get('accept_tasks') is False and not cfg.get('executor')):
+                    counts = {}
+                else:
+                    raise Conflict('receiver_state_unknown')
             if any(counts.get(key) for key in ('running', 'queued', 'waiting', 'blocked')) or beat.get('inline_receipts', {}).get('pending'):
                 raise Conflict('receiver_busy')
         return status
@@ -198,8 +206,7 @@ class Receiver:
         if not desired or not installed:
             raise Conflict('receiver_runtime_missing')
         old, new = digest(installed), digest(desired)
-        if old != new and not (connection.get('kind') == 'device' and old == PREVIOUS_COMPANION_SHA256
-                               and marker.get('schema') == 'anet-client-companion/1' and marker.get('source') == 'bundled'):
+        if old != new and not service.migratable_companion(installed, marker):
             raise Conflict('receiver_companion_upgrade_required')
         return old, new
 
@@ -211,10 +218,29 @@ class Receiver:
         if digest(before) != plan['before_companion'] or digest(desired) != plan['target_companion']:
             raise Conflict('receiver_plan_changed')
         if before != desired:
-            if plan.get('connection_kind') != 'device' or digest(before) != PREVIOUS_COMPANION_SHA256:
+            marker = parse(read_bytes(self.root/'portal/client-companion.json'))
+            if not service.migratable_companion(before, marker):
                 raise Conflict('receiver_companion_upgrade_required')
             with self.client.locked():
                 self.client.commit(target, before, desired)
+
+    def clear_connection_only(self, plan):
+        path = self.root/'portal/connection-only'
+        with self.client.locked():
+            before = read_bytes(path)
+            if (path.is_file() != plan.get('connection_only', False)
+                    or digest(before) != plan.get('before_connection_only', digest(None))):
+                raise Conflict('receiver_plan_changed')
+            if before is not None:
+                path.unlink()
+            return before
+
+    def restore_connection_only(self, before):
+        path = self.root/'portal/connection-only'
+        if before is not None:
+            with self.client.locked():
+                if not path.exists():
+                    private_raw(path, before)
 
     def prepare(self, request):
         self.paths()
@@ -265,7 +291,9 @@ class Receiver:
             'before_taskd': digest(before), 'before_native': digest(native_raw), 'taskd_config': proposed,
             'context': safe_context(self.context), 'state': 'prepared'}
         plan.update(before_companion=before_companion, target_companion=target_companion,
-                    connection_kind=connection.get('kind'))
+                    connection_kind=connection.get('kind'),
+                    connection_only=(self.root/'portal/connection-only').is_file(),
+                    before_connection_only=digest(read_bytes(self.root/'portal/connection-only')))
         with self.client.locked():
             ensure_directory(self.plan_root)
             private_raw(self.plan_root / (plan_id + '.json'), json.dumps(plan).encode())
@@ -290,6 +318,10 @@ class Receiver:
         if not plain(plan['workspace']).is_dir():
             raise Conflict('receiver_workspace_invalid')
         if digest(read_bytes(self.root/'portal/connector.py')) != plan['before_companion']:
+            raise Conflict('receiver_plan_changed')
+        mode = self.root/'portal/connection-only'
+        if (mode.is_file() != plan.get('connection_only', False)
+                or digest(read_bytes(mode)) != plan.get('before_connection_only', digest(None))):
             raise Conflict('receiver_plan_changed')
         self.idle()
 
@@ -380,6 +412,9 @@ def _run_worker(plan_path):
     committed = False
     activated = False
     companion_stopped = False
+    original_companion = read_bytes(receiver.root/'portal/connector.py')
+    connection_only_before = None
+    connection_only_cleared = False
     heartbeat = parse(read_bytes(receiver.task/'status.json'))
     was_running = bool(heartbeat and 0 <= time.time()-heartbeat.get('ts', 0) < 60)
     stop = receiver.task/'stop'
@@ -417,10 +452,15 @@ def _run_worker(plan_path):
         good, _ = run_selftest(node, plan['taskd_config'], app)
         if not good:
             raise Conflict('receiver_native_input_required')
-        receiver.idle()
+        # Both process-lifetime locks are held here. The last heartbeat belongs
+        # to the stopped daemon and may describe its old requester-only config;
+        # still check live native tasks before changing portal admission.
+        receiver.idle(daemon_stopped=True)
         companion.control(receiver.context, 'stop')
         companion_stopped = True
         receiver.update_companion(plan)
+        connection_only_before = receiver.clear_connection_only(plan)
+        connection_only_cleared = True
         connector = receiver.root/'portal/connector.py'
         result = subprocess.run([str(python), str(connector), 'configure', '--data-dir', str(receiver.root),
             '--anet', str(receiver.client.require_binary()), '--transport', 'https', '--no-report'],
@@ -461,10 +501,17 @@ def _run_worker(plan_path):
     finally:
         for lock in reversed(locks):
             lock.release()
-        if plan.get('state') != 'ready' and was_running and not activated:
-            if stop.exists():
-                stop.unlink()
-            autostart.install(receiver.task, argv, receiver.task/'taskd.out.log', start=True)
+        if plan.get('state') != 'ready' and not activated:
+            target = receiver.root/'portal/connector.py'
+            if original_companion is not None and digest(read_bytes(target)) == plan['target_companion']:
+                with receiver.client.locked():
+                    receiver.client.commit(target, read_bytes(target), original_companion)
+            if connection_only_cleared:
+                receiver.restore_connection_only(connection_only_before)
+            if was_running:
+                if stop.exists():
+                    stop.unlink()
+                autostart.install(receiver.task, argv, receiver.task/'taskd.out.log', start=True)
         if companion_stopped:
             try:
                 companion.control(receiver.context, 'start')

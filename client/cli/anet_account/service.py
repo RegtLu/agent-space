@@ -8,6 +8,22 @@ import sys
 import time
 from .network import read_private,write_private,private_existing,plain,NetworkError
 
+# Exact previous desktop-shipped connector. Never overwrite operator-owned code.
+PREVIOUS_COMPANION_SHA256 = frozenset({
+    '011e49f4c79df9568609f83b7d54284727f7ec8a045ca86bcdbdd6d73f6df1ac',
+    '5ae35873f795a9fe2dd2ee1a76d9d44c438922f60984784df3e0f41d0aa1a20a',
+    # Reviewed recovery connector: upstream 0.9.3 + Windows DACL repair and
+    # explicit, persistent connection-only mode. Contains no node identity.
+    '10024798b2cedf70d5a313a788773a47cb6c66150f80b48926d5bcf79b3aa32f',
+})
+
+
+def migratable_companion(content, ownership):
+    return (isinstance(content, bytes) and isinstance(ownership, dict)
+            and ownership.get('schema') == 'anet-client-companion/1'
+            and ownership.get('source') == 'bundled'
+            and hashlib.sha256(content).hexdigest() in PREVIOUS_COMPANION_SHA256)
+
 
 def running(root):
     path=Path(root)/'portal/heartbeat.lock'
@@ -47,9 +63,13 @@ def ensure(runtime,runner,new_connection=False,start_existing=False):
     if stable.exists() and not new_connection and not start_existing and not read_private(marker):
         return {**current,'detail':'现有连接服务未运行，请在服务设置中启动；配置保持不变。'}
     if stable.exists():private_existing(stable)
-    source=stable if stable.exists() else Path(__file__).with_name('companion')/'connector.py'
+    bundled=Path(__file__).with_name('companion')/'connector.py'
+    source=stable if stable.exists() else bundled
+    ownership=read_private(marker) or {}
+    if stable.exists() and bundled.is_file() and migratable_companion(stable.read_bytes(),ownership):
+        source=bundled
     if not source.is_file():raise NetworkError('companion_missing')
-    write_private(marker,{'schema':'anet-client-companion/1','source':'bundled','state':'installing'})
+    write_private(marker,{'schema':'anet-client-companion/1','source':ownership.get('source','bundled' if source==bundled else 'existing'),'state':'installing'})
     argv=[sys.executable,str(source),'install','--data-dir',str(root),'--anet',runner.binary]
     try:
         p=subprocess.run(argv,capture_output=True,timeout=45,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
@@ -58,7 +78,7 @@ def ensure(runtime,runner,new_connection=False,start_existing=False):
     for _ in range(60):
         current=inspect(runtime)
         if current['running']:
-            write_private(marker,{'schema':'anet-client-companion/1','source':'bundled','state':'running'})
+            write_private(marker,{'schema':'anet-client-companion/1','source':ownership.get('source','bundled' if source==bundled else 'existing'),'state':'running'})
             return current
         time.sleep(.5)
     raise NetworkError('companion_install_unverified')
@@ -95,7 +115,7 @@ def control(runtime,action):
         from ctypes import wintypes
         parse=ctypes.windll.shell32.CommandLineToArgvW;parse.argtypes=[wintypes.LPCWSTR,ctypes.POINTER(ctypes.c_int)];parse.restype=ctypes.POINTER(wintypes.LPWSTR)
         script="[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('python.exe','pythonw.exe') -and $_.CommandLine -and $_.CommandLine.Contains('connector.py') } | Select-Object ProcessId,CommandLine,@{Name='Created';Expression={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress"
-        env=dict(os.environ);env.pop('PSModulePath',None)
+        env={k:v for k,v in os.environ.items() if k.casefold()!='psmodulepath'}
         p=subprocess.run(['powershell.exe','-NoProfile','-Command',script],capture_output=True,timeout=20,env=env,creationflags=subprocess.CREATE_NO_WINDOW)
         if p.returncode:raise NetworkError('companion_stop_unverified')
         rows=json.loads(p.stdout.decode('utf-8-sig')) if p.stdout.strip() else []

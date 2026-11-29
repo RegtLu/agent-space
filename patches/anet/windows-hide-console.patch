@@ -1,0 +1,126 @@
+diff --git a/cmd/anet/hide_other.go b/cmd/anet/hide_other.go
+new file mode 100644
+index 00000000..2b930717
+--- /dev/null
++++ b/cmd/anet/hide_other.go
+@@ -0,0 +1,7 @@
++//go:build !windows
++
++package main
++
++import "os/exec"
++
++func hideBackgroundWindow(c *exec.Cmd) {}
+diff --git a/cmd/anet/hide_windows.go b/cmd/anet/hide_windows.go
+new file mode 100644
+index 00000000..8450be03
+--- /dev/null
++++ b/cmd/anet/hide_windows.go
+@@ -0,0 +1,19 @@
++//go:build windows
++
++package main
++
++import (
++	"os/exec"
++	"syscall"
++)
++
++// CREATE_NO_WINDOW is ignored with DETACHED_PROCESS or CREATE_NEW_CONSOLE.
++// Keep job/process-group flags while ensuring background children get no console.
++func hideBackgroundWindow(c *exec.Cmd) {
++	if c.SysProcAttr == nil {
++		c.SysProcAttr = &syscall.SysProcAttr{}
++	}
++	c.SysProcAttr.HideWindow = true
++	c.SysProcAttr.CreationFlags &^= 0x00000008 | 0x00000010
++	c.SysProcAttr.CreationFlags |= 0x08000000
++}
+diff --git a/cmd/anet/hide_windows_test.go b/cmd/anet/hide_windows_test.go
+new file mode 100644
+index 00000000..ed584d12
+--- /dev/null
++++ b/cmd/anet/hide_windows_test.go
+@@ -0,0 +1,35 @@
++//go:build windows
++
++package main
++
++import (
++	"fmt"
++	"os"
++	"os/exec"
++	"strings"
++	"syscall"
++	"testing"
++
++	"golang.org/x/sys/windows"
++)
++
++func TestWindowsBackgroundChildHasNoConsole(t *testing.T) {
++	if os.Getenv("ANET_TEST_CONSOLE_CHILD") == "1" {
++		window, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow").Call()
++		fmt.Printf("console=%d\n", window)
++		return
++	}
++	for _, flags := range []uint32{0, detachedProcess | createNewProcessGroup, 0x10 | createNewProcessGroup} {
++		c := exec.Command(os.Args[0], "-test.run=^TestWindowsBackgroundChildHasNoConsole$")
++		c.Env = append(os.Environ(), "ANET_TEST_CONSOLE_CHILD=1")
++		c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: flags}
++		hideBackgroundWindow(c)
++		if c.SysProcAttr.CreationFlags != (flags&^(0x8|0x10)|0x08000000) || !c.SysProcAttr.HideWindow {
++			t.Fatalf("unexpected process attributes: %+v", c.SysProcAttr)
++		}
++		out, err := c.CombinedOutput()
++		if err != nil || !strings.Contains(string(out), "console=0\n") {
++			t.Fatalf("background child got a console: %q, %v", out, err)
++		}
++	}
++}
+diff --git a/cmd/anet/main.go b/cmd/anet/main.go
+index a6e27655..1975acee 100644
+--- a/cmd/anet/main.go
++++ b/cmd/anet/main.go
+@@ -537,6 +537,7 @@ func startDaemonDetached(layout daemon.Layout, wait time.Duration, dir string) e
+ 	c.Stdout = logf
+ 	c.Stderr = logf
+ 	c.SysProcAttr = detachSysProcAttr() // new session so it outlives the launching shell (see spawn_*.go)
++	hideBackgroundWindow(c)
+ 	c, err = startDetached(c)
+ 	if err != nil {
+ 		return fmt.Errorf("start daemon: %w", err)
+diff --git a/cmd/anet/maintenance.go b/cmd/anet/maintenance.go
+index 70576f77..5cb82f9b 100644
+--- a/cmd/anet/maintenance.go
++++ b/cmd/anet/maintenance.go
+@@ -119,6 +119,7 @@ type pipeChild struct {
+ 
+ func startMaintenanceChild(l daemon.Layout, r maintenance.Runtime) (maintenance.Child, error) {
+ 	c := &pipeChild{cmd: exec.Command(r.Path, "daemon", "--supervised"), done: make(chan struct{})}
++	hideBackgroundWindow(c.cmd)
+ 	c.cmd.Env = append(os.Environ(), "ANET_DATA_DIR="+l.Root)
+ 	c.cmd.Stderr = os.Stderr
+ 	var err error
+@@ -424,6 +425,7 @@ func forwardMaintainedClient(l daemon.Layout, args []string) (bool, int, error)
+ 		return false, 0, errors.New("pinned client signature/hash check failed")
+ 	}
+ 	c := exec.Command(st.Current.Path, os.Args[1:]...)
++	hideBackgroundWindow(c)
+ 	c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+ 	if err = c.Run(); err != nil {
+ 		var exit *exec.ExitError
+diff --git a/cmd/anet/maintenance_service.go b/cmd/anet/maintenance_service.go
+index ae464faf..be1ff45e 100644
+--- a/cmd/anet/maintenance_service.go
++++ b/cmd/anet/maintenance_service.go
+@@ -62,7 +62,9 @@ func maintenanceService(l daemon.Layout, remove bool) error {
+ 		if remove {
+ 			args = []string{"DELETE", key, "/v", name, "/f"}
+ 		}
+-		if out, e := exec.Command("reg.exe", args...).CombinedOutput(); e != nil {
++		command := exec.Command("reg.exe", args...)
++		hideBackgroundWindow(command)
++		if out, e := command.CombinedOutput(); e != nil {
+ 			return fmt.Errorf("startup registry: %w: %s", e, out)
+ 		}
+ 		fmt.Println("Updated per-user logon startup:", name)

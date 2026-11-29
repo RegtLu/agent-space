@@ -22,10 +22,14 @@ git checkout 6dc9b6793e46d3a630c9836349e5ca635d4ef761
 git switch -c agent-space-reliability
 git apply --check ../agent-space/patches/anet/execution-reliability.patch
 git apply ../agent-space/patches/anet/execution-reliability.patch
+git apply --check ../agent-space/patches/anet/windows-hide-console.patch
+git apply ../agent-space/patches/anet/windows-hide-console.patch
 ```
 
-ANet requires the Go version named in its `go.mod`. The integration tests in
-Agent Space use a fake transport and do not compile or validate this patch.
+ANet requires the Go version named in its `go.mod`. Run `go test ./cmd/anet
+-run 'TestWindowsBackgroundChildHasNoConsole|TestWindowsDetach|TestWindowsStartDetached'
+-count=1` on Windows to verify that real background children have no console.
+The Python integration tests alone do not compile or validate the Go patch.
 
 ## License
 

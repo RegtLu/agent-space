@@ -180,8 +180,8 @@
     },
     {
       "path": "broker/vendor/taskd/platform/proc.py",
-      "sha256": "ebc3354582c88bcb5097380bcc0ca7f184d7f3ac9b1038440779712ad3838293",
-      "bytes": 4158
+      "sha256": "38ae4af1af92b02b5f30108d92769ff93dc791a045c6db7261cb986f8bc92bce",
+      "bytes": 4425
     },
     {
       "path": "broker/vendor/taskd/probes/__init__.py",

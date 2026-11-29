@@ -145,6 +145,11 @@ class PolicyUpgradePreflightTests(unittest.TestCase):
     def test_reused_node_is_not_modified_or_treated_as_managed_upgrade(self):
         self.set_policy('harness_sources', 'owned_sources')
         receipt = engine.read(self.current)
+        # Match the fixture's real runtime, rather than a historical machine's
+        # Python pin. Reuse still has to pass the normal broker runtime check.
+        config = engine.read(self.config)
+        config['requester']['owned_sources']['release_policy']['broker_exe_sha256'] = engine.sha(Path(receipt['runtime']['python_exe']))
+        engine.atomic(self.config, config)
         receipt['node_reused'] = True
         engine.atomic(self.current, receipt)
         before = {str(p): p.read_bytes() for p in self.node.rglob('*') if p.is_file()}

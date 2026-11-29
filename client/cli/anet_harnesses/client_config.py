@@ -766,6 +766,11 @@ def execute(request, context):
     except Conflict as error:
         return envelope(ok=False, state='needs_attention', code=str(error), detail=FRIENDLY.get(str(error), '配置未更改，请检查现有设置。'))
     except Exception as error:
+        from anet_account import MESSAGES
+        from anet_account.network import NetworkError
+        if isinstance(error, NetworkError):
+            return envelope(ok=False, state='needs_attention', code=error.code,
+                            detail=MESSAGES.get(error.code, '连接服务尚未就绪，请检查账户与服务状态。'))
         return envelope(ok=False, state='needs_attention', code=type(error).__name__, detail='操作未完成，请稍后重试检查。')
 
 
