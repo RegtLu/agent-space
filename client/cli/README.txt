@@ -13,10 +13,9 @@ ANet Config — macOS / Linux
 检查失败时会停止并显示原因；不会悄悄改回旧程序。
 确需指定程序时，可用全局参数 --anet-binary 指定自己已确认的路径。
 
-setup 会提示输入门户地址、门户执行器（Codex / Claude Code / DeepSeek Harness，
-默认 Codex）、账户、密码、工作目录和要接入的软件。输入有误时会重新提示，
+setup 会提示输入门户地址、账户、密码、工作目录和要接入的软件。输入有误时会重新提示，
 不会丢失已完成的登录；软件编号处直接回车可稍后配置。
-自动化可用 --executor codex|claude|deepseek、--workspace 和 --agents 跳过提示。
+自动化可用 --workspace 和 --agents 跳过提示；开启接收执行器使用 receiver enable --harness。
 默认门户为 https://124.222.173.36:8888。
 密码仅用于这次登录，不写入配置文件或命令参数。
 ANet 登录与模型软件登录相互独立；按诊断结果完成所选软件的登录。

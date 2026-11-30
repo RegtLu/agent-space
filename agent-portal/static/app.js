@@ -2359,6 +2359,7 @@ function edit(a = null, kind = "agent", returnTarget = null) {
         $("#disconnect").onclick = guard(async () => {
             if (!confirm(`断开「${a.name}」？这台电脑需要重新连接才能继续使用。`)) return;
             await api(recordApi(a) + "/" + a.id + "/disconnect", "POST", {});
+            if (directView.agent?.id === a.id) closeAgentChat();
             modal.close();
             await load();
             toast("已断开，资料还在", "ok");
@@ -2401,6 +2402,7 @@ function confirmDeleteRecord(a, after = () => load()) {
         go.disabled = true;
         try {
             await api(recordApi(a) + "/" + a.id, "DELETE", {});
+            if (directView.agent?.id === a.id) closeAgentChat();
             modal.close();
             toast(`已删除「${a.name}」`, "ok");
             await after();

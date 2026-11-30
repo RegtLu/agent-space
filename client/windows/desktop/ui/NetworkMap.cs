@@ -47,6 +47,7 @@ namespace ANetDesktop {
   DispatcherTimer graphTimer,chatTimer,fxTimer;
   readonly ScaleTransform mapScale=new ScaleTransform(1.0,1.0);
   readonly TranslateTransform mapPan=new TranslateTransform(0.0,0.0);
+  readonly TransformGroup mapTransform=new TransformGroup();
   bool mapDragging,mapDragMoved;
   Point mapDragStart,mapPanStart;
   string mapSearch="",firstSearchTag="";
@@ -99,8 +100,8 @@ namespace ANetDesktop {
      RenderBackdropField();
     }
    };
-   // Zoom (mouse wheel, anchored at the cursor) and pan (drag empty space) share one transform for nodes and sparks.
-   var mapTransform=new TransformGroup();
+   // Zoom (mouse wheel, anchored at the cursor) and pan (drag empty space) share one transform for nodes, sparks and world auras.
+   mapTransform.Children.Clear();
    mapTransform.Children.Add(mapScale);
    mapTransform.Children.Add(mapPan);
    Find<Canvas>("GraphCanvas").RenderTransform=mapTransform;
@@ -556,12 +557,14 @@ namespace ANetDesktop {
    bg.Children.Clear();
    if(currentGraph==null)return;
    EnsureDust(cachedW,cachedH);
+   var worldBg=new Canvas{RenderTransform=mapTransform,IsHitTestVisible=false};
+   bg.Children.Add(worldBg);
 
    // 1. Subtle orbit guide ellipse
    if(cachedGeo.Count>1&&mapFocusKey==""){
     var orbit=new Ellipse{Width=cachedRx*2,Height=cachedRy*2,Stroke=Brush("#1294A3B8"),StrokeThickness=1,StrokeDashArray=new DoubleCollection{2,6},IsHitTestVisible=false};
     Canvas.SetLeft(orbit,cachedCx-cachedRx);Canvas.SetTop(orbit,cachedCy-cachedRy);
-    bg.Children.Add(orbit);
+    worldBg.Children.Add(orbit);
    }
 
    // 2. Hub warm breathing aura + radar pulse ring
@@ -569,13 +572,13 @@ namespace ANetDesktop {
    double breath=0.13+0.03*Math.Sin(animSec*1.6);
    var hubAura=new Ellipse{Width=hubGlowR*2,Height=hubGlowR*2,Fill=MakeRadialGlow(ParseHex("#FF5B36"),breath*cachedHubOpacity,0.04*cachedHubOpacity),IsHitTestVisible=false};
    Canvas.SetLeft(hubAura,cachedCx-hubGlowR);Canvas.SetTop(hubAura,cachedCy-hubGlowR);
-   bg.Children.Add(hubAura);
+   worldBg.Children.Add(hubAura);
 
    double pulseK=(animSec%4.2)/4.2;
    double pulseR=(34.0+pulseK*165.0)*cachedHubScale;
    var pulseRing=new Ellipse{Width=pulseR*2,Height=pulseR*2,Stroke=Solid(Color.FromArgb((byte)Clamp((1.0-pulseK)*46*cachedHubOpacity,0,255),255,145,84)),StrokeThickness=1.1,IsHitTestVisible=false};
    Canvas.SetLeft(pulseRing,cachedCx-pulseR);Canvas.SetTop(pulseRing,cachedCy-pulseR);
-   bg.Children.Add(pulseRing);
+   worldBg.Children.Add(pulseRing);
 
    // 3. Member soft radial auras (for me, focused, or hovered member)
    for(int i=0;i<cachedGeo.Count;i++){
@@ -589,7 +592,7 @@ namespace ANetDesktop {
     double a0=(hoverMemberKey==it.Key||mapFocusKey==it.Key)?0.20:0.11;
     var aura=new Ellipse{Width=ar*2,Height=ar*2,Fill=MakeRadialGlow(ac,a0,a0*0.28),IsHitTestVisible=false};
     Canvas.SetLeft(aura,mp.X-ar);Canvas.SetTop(aura,mp.Y-ar);
-    bg.Children.Add(aura);
+    worldBg.Children.Add(aura);
    }
 
    // 4. Drifting starfield dust

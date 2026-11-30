@@ -179,7 +179,7 @@ def release_connection(c, a):
     if candidate:hub_action('revoke',candidate)
     if a['executor']=='workbuddy':workbuddy().revoke(a)
     c.execute('DELETE FROM interactions WHERE agent_id=?',(a['id'],))
-    c.execute('UPDATE agents SET aid=NULL,node_hash=NULL,pair_hash=NULL,candidate_aid=NULL,challenge=NULL,provisioned=0,last_seen=NULL,node_connected=0,policy_ok=0,executor_ready=0,runtime=NULL,work=NULL WHERE id=?',(a['id'],))
+    c.execute('UPDATE agents SET aid=NULL,node_hash=NULL,pair_hash=NULL,pair_expires=NULL,candidate_aid=NULL,challenge=NULL,provisioned=0,last_seen=NULL,node_connected=0,policy_ok=0,executor_ready=0,capabilities=NULL,requester_ready=0,runtime=NULL,work=NULL,work_content=NULL WHERE id=?',(a['id'],))
 
 def agent_view(a, owner, viewer=None):
     keys=['kind','executor','id','name','description','visibility','aid','enabled','last_seen','node_connected','policy_ok','executor_ready','created_at']

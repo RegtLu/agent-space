@@ -34,14 +34,12 @@ class PromptLoopTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.choose_agents(), [])
 
-    def test_executor_prompt_defaults_to_codex_and_reprompts(self):
-        with patch.object(cli.sys, 'stdin', TtyInput()), patch('builtins.input', side_effect=['7', '']):
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-                self.assertEqual(cli.choose_executor(), 'codex')
-        self.assertIn('无法识别', err.getvalue())
-        with patch.object(cli.sys, 'stdin', TtyInput()), patch('builtins.input', side_effect=['2']):
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli.choose_executor(), 'claude')
+    def test_login_request_keeps_device_enrollment_codex_contract(self):
+        args = cli.parser().parse_args(['login', '--portal', 'https://portal.example', '--username', 'me', '--password-stdin'])
+        with patch.object(cli.sys, 'stdin', io.StringIO('secret\n')):
+            req = cli.login_request(args)
+        self.assertEqual(req['executor'], 'codex')
+        self.assertNotIn('--executor', cli.parser().format_help())
 
     def test_setup_keeps_login_progress_after_bad_agent_number(self):
         calls = []
@@ -58,10 +56,10 @@ class PromptLoopTests(unittest.TestCase):
                 patch('builtins.input', side_effect=['5', '2']):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = cli.main(['--data-dir', tmp, 'setup', '--portal', 'https://portal.example', '--username', 'me',
-                                 '--password-stdin', '--executor', 'deepseek', '--workspace', str(Path(tmp) / 'work')])
+                                 '--password-stdin', '--workspace', str(Path(tmp) / 'work')])
         self.assertEqual(code, 0)
         self.assertEqual(calls[0]['action'], 'account.login')
-        self.assertEqual(calls[0]['executor'], 'deepseek')
+        self.assertEqual(calls[0]['executor'], 'codex')
         self.assertEqual(calls[0]['password'], '')
         self.assertIn({'action': 'config.connect', 'harness': 'claude_code'}, calls)
 
@@ -242,13 +240,6 @@ class LocalizationTests(unittest.TestCase):
         self.assertNotIn('usage:', text)
         self.assertNotIn('optional arguments', text)
         self.assertNotIn('==SUPPRESS==', text)
-
-    def test_executors_match_portal_executors(self):
-        try:
-            from anet_harnesses.receiver_config import PORTAL_EXECUTORS
-        except ImportError:
-            self.skipTest('runtime dependencies unavailable')
-        self.assertEqual(set(cli.EXECUTORS), set(PORTAL_EXECUTORS.values()))
 
 
 if __name__ == '__main__':

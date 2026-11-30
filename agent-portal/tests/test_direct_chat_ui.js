@@ -212,6 +212,8 @@ const loadBody = source.slice(source.indexOf('async function load(fetchFirst = t
 assert.ok(!loadBody.includes('closeAgentChat()'), 'route changes must not close the chat drawer');
 assert.ok(source.includes('directDetachWorkbench()') && source.includes('directReattachWorkbench(keptWorkbench)'), 'shell() must keep the open drawer');
 assert.ok(source.includes('opener.focus('), 'closing the drawer must return focus to its opener');
+const deleteBody = source.slice(source.indexOf('function confirmDeleteRecord('), source.indexOf('function connectComputer('));
+assert.ok(deleteBody.includes('if (directView.agent?.id === a.id) closeAgentChat()'), 'deleting the active chat agent must close its workbench drawer');
 
 // 11. Incremental rendering, stream backoff, recovery and attachment limits
 assert.ok(!/log\.innerHTML\s*=\s*msgHtml/.test(source), 'message history must not be rebuilt on every progress event');

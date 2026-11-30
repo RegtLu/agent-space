@@ -20,10 +20,6 @@ from .native import discover, install
 DEFAULT_PORTAL = 'https://124.222.173.36:8888'
 HARNESSES = ('codex', 'claude_code', 'workbuddy', 'deepseek_harness')
 NAMES = dict(zip(HARNESSES, ('Codex', 'Claude Code', 'WorkBuddy', 'DeepSeek Harness')))
-# Portal-side executors accepted at enrollment; mirrors
-# anet_harnesses.receiver_config.PORTAL_EXECUTORS values.
-EXECUTORS = ('codex', 'claude', 'deepseek')
-EXECUTOR_NAMES = {'codex': 'Codex', 'claude': 'Claude Code', 'deepseek': 'DeepSeek Harness'}
 EFFORTS = ('auto', 'low', 'medium', 'high', 'xhigh')
 VERSION_PATTERN = r'[0-9]+\.[0-9]+\.[0-9]+(?:-preview\.[0-9]+)?'
 LAUNCHER_MARKER = '# ANet Config managed launcher'
@@ -126,7 +122,6 @@ def parser():
         s.add_argument('--username', help='账户名；未提供时交互输入')
         s.add_argument('--password-stdin', action='store_true', help='从标准输入读取密码，用于自动化')
         s.add_argument('--name', default=socket.gethostname(), help='设备显示名称')
-        s.add_argument('--executor', choices=EXECUTORS, help='门户中此设备使用的执行器（默认 codex）')
         if name == 'setup':
             s.add_argument('--workspace', type=Path, help='智能体工作目录')
             s.add_argument('--agents', nargs='+', choices=HARNESSES, help='要接入的智能体软件')
@@ -204,18 +199,6 @@ def warn(message):
     print(paint('!', '33') + ' ' + message, file=sys.stderr)
 
 
-def choose_executor(default='codex'):
-    options = '  '.join(str(i) + ' ' + EXECUTOR_NAMES[e] for i, e in enumerate(EXECUTORS, 1))
-    print('门户执行器：' + options)
-    while True:
-        value = prompt('输入执行器编号或名称', str(EXECUTORS.index(default) + 1))
-        if value in EXECUTORS:
-            return value
-        if value.isdigit() and 1 <= int(value) <= len(EXECUTORS):
-            return EXECUTORS[int(value) - 1]
-        warn('无法识别“' + value + '”。请输入 1-' + str(len(EXECUTORS)) + ' 的编号，直接回车使用 ' + EXECUTOR_NAMES[default] + '。')
-
-
 def choose_agents():
     print('可接入：' + '  '.join(str(i) + ' ' + NAMES[h] for i, h in enumerate(HARNESSES, 1)))
     while True:
@@ -259,9 +242,6 @@ def choose_workspace(given):
 def login_request(args):
     if args.command == 'setup' and sys.stdin.isatty() and args.portal == DEFAULT_PORTAL:
         args.portal = prompt('门户地址', args.portal)
-    executor = getattr(args, 'executor', None)
-    if not executor:
-        executor = choose_executor() if args.command == 'setup' and sys.stdin.isatty() else 'codex'
     username = args.username or prompt('账户名')
     if args.password_stdin:
         password = sys.stdin.readline(8193).rstrip('\r\n')
@@ -272,7 +252,7 @@ def login_request(args):
     if not username or not password or len(password) > 8192:
         raise UsageError('请输入有效的账户名和密码。')
     return {'action': 'account.login', 'portal': args.portal, 'username': username,
-            'password': password, 'name': args.name, 'executor': executor}
+            'password': password, 'name': args.name, 'executor': 'codex'}
 
 
 def successful(result):
