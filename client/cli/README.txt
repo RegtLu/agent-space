@@ -13,7 +13,10 @@ ANet Config — macOS / Linux
 检查失败时会停止并显示原因；不会悄悄改回旧程序。
 确需指定程序时，可用全局参数 --anet-binary 指定自己已确认的路径。
 
-setup 会提示输入门户地址、账户、密码、工作目录和要接入的软件。
+setup 会提示输入门户地址、门户执行器（Codex / Claude Code / DeepSeek Harness，
+默认 Codex）、账户、密码、工作目录和要接入的软件。输入有误时会重新提示，
+不会丢失已完成的登录；软件编号处直接回车可稍后配置。
+自动化可用 --executor codex|claude|deepseek、--workspace 和 --agents 跳过提示。
 默认门户为 https://124.222.173.36:8888。
 密码仅用于这次登录，不写入配置文件或命令参数。
 ANet 登录与模型软件登录相互独立；按诊断结果完成所选软件的登录。
@@ -40,12 +43,45 @@ ANet 登录与模型软件登录相互独立；按诊断结果完成所选软件
 WorkBuddy 的 MCP 工具连接已经支持；作为接收执行器还需要独立授权和可靠完成回执，当前不能开启。
 通用 Python 包的接收功能还需要所选软件的 SDK；原生包包含 Claude 和 DeepSeek 的执行组件。
 
+本机多智能体端点与角色画像：
+  anet-config profiles list
+  anet-config profiles save --id frontend-ui --name 前端交互专员 --harness claude_code --effort auto
+  anet-config profiles enable frontend-ui
+  anet-config profiles disable frontend-ui
+  anet-config profiles remove frontend-ui
+
+--effort 可选 auto、low、medium、high、xhigh；auto 按任务内容自动选择推理强度。
+旧写法 profiles toggle --id 标识 [--no-enabled] 仍然可用。
+
 全局参数放在子命令前，例如：
   anet-config --data-dir ~/.anet --json status
+
+输出在终端中显示彩色状态符号（✓ 正常、! 需要处理、✗ 未完成）；
+输出到管道或文件、设置 NO_COLOR 环境变量或使用 --no-color 时为纯文本。
+--json 输出保持机器可读格式。
+
+退出码：
+  0    成功
+  1    操作未完成（其他错误）
+  2    参数或输入有误，例如缺少必填项、非交互运行缺少 --yes
+  3    需要登录，或账户、密码核验失败
+  4    网络或门户不可用
+  5    本机配置需要处理，例如已有配置被保留、程序校验失败
+  130  已中断（Ctrl+C）
 
 配置完成后，直接在 Codex、Claude Code、WorkBuddy 或 DeepSeek Harness
 中使用 ANet。本软件管理连接、配置和服务；任务可从智能体软件或门户对话发起。
 
-升级：下载新版本并再次运行 sh install.sh；节点数据不在软件目录。
-卸载：删除 ~/.local/bin/anet-config 和 ~/.local/lib/anet-config；
+升级：
+  anet-config update --version 版本号
+从门户下载该版本的 install-anet.sh 并校验安装；版本号可在门户下载页查看
+（暂不支持自动查询最新版本）。门户默认使用已登录的门户，可用 --portal 指定；
+安装目录可用 --prefix 指定（默认 ~/.local）。
+也可以下载新版本并再次运行 sh install.sh。节点数据不在软件目录。
+
+卸载：
+  anet-config uninstall          确认后删除
+  anet-config uninstall --yes    不再确认
+删除 ~/.local/bin/anet-config 和 ~/.local/lib/anet-config（可用 --prefix 指定）；
 这会保留 ~/.anet 中的身份、连接和记录，也保留智能体软件中的 MCP 配置。
+非 ANet Config 安装的同名命令不会被删除。
