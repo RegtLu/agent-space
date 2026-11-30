@@ -46,6 +46,7 @@ const ICONS = {
     eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
     wrench: '<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4Z"/>',
     bolt: '<path d="M13 3 5 14h6l-1 7 8-11h-6Z"/>',
+    trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
 };
 function icon(name, cls = "") {
     return `<svg class="icon ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.agent}</svg>`;
@@ -2212,6 +2213,7 @@ function bindCards() {
     );
     on("[data-act=setup]", "click", (el) => pair(findRecord(el.dataset.id)));
     on("[data-act=edit]", "click", (el) => edit(findRecord(el.dataset.id)));
+    on("[data-act=delete]", "click", (el) => confirmDeleteRecord(findRecord(el.dataset.id)));
     on("[data-act=new-agent]", "click", () => edit(null, "agent"));
     $$(".agent-card[data-card]").forEach((card) => {
         card.classList.add("clickable");
@@ -2281,7 +2283,7 @@ function recordRow(a) {
       ${device ? "" : workSummary(a)}
     </div>
     ${pipeline(a)}
-    <div class="record-actions"><button class="icon-btn" data-act="edit" data-id="${a.id}" aria-label="编辑" title="编辑">${icon("wrench")}</button>${a.aid ? `<button class="btn small ghost" data-act="details" data-id="${a.id}">详情</button>` : ""}<button class="btn small ${main[2]}" data-act="${main[0]}" data-id="${a.id}">${main[1]}</button></div>
+    <div class="record-actions"><button class="icon-btn" data-act="edit" data-id="${a.id}" aria-label="编辑" title="编辑">${icon("wrench")}</button>${a.is_owner ? `<button class="icon-btn danger-icon" data-act="delete" data-id="${esc(a.id)}" aria-label="删除 ${esc(a.name)}" title="删除">${icon("trash")}</button>` : ""}${a.aid ? `<button class="btn small ghost" data-act="details" data-id="${a.id}">详情</button>` : ""}<button class="btn small ${main[2]}" data-act="${main[0]}" data-id="${a.id}">${main[1]}</button></div>
   </article>`;
 }
 function renderMine() {
@@ -2316,7 +2318,7 @@ function edit(a = null, kind = "agent", returnTarget = null) {
       ${device ? "" : `<fieldset class="choice"><legend>谁能用</legend><label class="option"><input type="radio" name="visibility" value="private" ${a?.visibility === "public" ? "" : "checked"}><span><strong>${icon("lock")}只有我</strong><small>只有你名下连上的电脑能给它派任务。</small></span></label><label class="option"><input type="radio" name="visibility" value="public" ${a?.visibility === "public" ? "checked" : ""}><span><strong>${icon("globe")}团队共享</strong><small>空间里的成员都能看到，也都能派任务。</small></span></label></fieldset>`}
       <p class="form-error" role="alert"></p>
       <div class="form-actions"><button type="button" class="btn ghost" id="form-cancel">取消</button><button type="submit" class="btn primary">${a ? "保存" : "下一步"}${a ? "" : icon("arrow")}</button></div>
-      ${a ? `<details class="danger-zone"><summary>${a.aid ? "断开连接" : "删除"}</summary><p>${a.aid ? "断开后这台电脑就不能再用这个连接了，资料会留着，之后可以重新连。" : "还没连上的记录会被删掉，它的连接说明也一起作废。"}</p><button type="button" class="btn danger" id="disconnect">${a.aid ? "确定断开" : "确定删除"}</button></details>` : ""}
+      ${a ? `<div class="danger-zone"><p class="danger-title">危险操作</p>${a.aid ? `<div class="danger-row"><p><strong>断开连接</strong><span>这台电脑不能再用这个连接，资料保留，之后可以重新连。</span></p><button type="button" class="btn danger-ghost small" id="disconnect">断开</button></div>` : ""}<div class="danger-row"><p><strong>删除${device ? "这台电脑" : "这个智能体"}</strong><span>${a.aid ? "会先断开连接，再删除资料和协作记录，无法恢复。" : "删除这条记录，未用完的连接说明一起作废。"}</span></p><button type="button" class="btn danger small" id="delete-record">删除</button></div></div>` : ""}
     </form>`,
     });
     if ($("#executor"))
@@ -2350,14 +2352,60 @@ function edit(a = null, kind = "agent", returnTarget = null) {
             formError(form, error);
         }
     };
-    if (a)
+    if (a && $("#disconnect"))
         $("#disconnect").onclick = guard(async () => {
+            if (!confirm(`断开「${a.name}」？这台电脑需要重新连接才能继续使用。`)) return;
             await api(recordApi(a) + "/" + a.id + "/disconnect", "POST", {});
-            if (!a.aid) await api(recordApi(a) + "/" + a.id, "DELETE", {});
             modal.close();
             await load();
-            toast(a.aid ? "已断开，资料还在" : "已删除", "ok");
+            toast("已断开，资料还在", "ok");
         });
+    if (a) $("#delete-record").onclick = () => confirmDeleteRecord(a);
+}
+
+/* Delete a device/agent record. Connected records are disconnected first (server does
+   both in one request). Owners delete their own; admins may delete any member's. */
+function confirmDeleteRecord(a, after = () => load()) {
+    if (!a) return toast("找不到这条记录，请刷新后重试", "bad");
+    const device = a.kind === "device",
+        connected = !!a.aid,
+        foreign = a.is_owner === false && a.owner_name;
+    const what = device ? "这台电脑" : "这个智能体";
+    openDialog({
+        kicker: "删除",
+        title: esc(`删除「${a.name}」？`),
+        sub: foreign ? esc(`这条记录属于 ${a.owner_name}，你正以管理员身份操作。`) : "",
+        body: `<div class="form delete-confirm">
+      <ul class="delete-effects">
+        ${connected ? `<li>立即断开连接，撤销${what}的节点凭证，正在进行的任务会中断。</li>` : ""}
+        <li>${what}的资料、协作记录和安装诊断会一起删除，<strong>无法恢复</strong>。</li>
+        ${!device && a.visibility === "public" ? "<li>团队成员将不能再给它派任务。</li>" : ""}
+        <li>之后想再用，需要重新添加并连接。</li>
+      </ul>
+      ${connected ? `<label><span>输入名称「<b>${esc(a.name)}</b>」以确认</span><input id="delete-name" autocomplete="off" spellcheck="false"></label>` : ""}
+      <p class="form-error" role="alert"></p>
+      <div class="form-actions"><button type="button" class="btn ghost" id="delete-cancel">取消</button><button type="button" class="btn danger" id="delete-go" ${connected ? "disabled" : ""}>${icon("trash")}永久删除</button></div>
+    </div>`,
+    });
+    const go = $("#delete-go"),
+        name = $("#delete-name");
+    if (name) {
+        name.oninput = () => (go.disabled = name.value.trim() !== a.name.trim());
+        name.focus();
+    }
+    $("#delete-cancel").onclick = () => modal.close();
+    go.onclick = async () => {
+        go.disabled = true;
+        try {
+            await api(recordApi(a) + "/" + a.id, "DELETE", {});
+            modal.close();
+            toast(`已删除「${a.name}」`, "ok");
+            await after();
+        } catch (error) {
+            formError($(".delete-confirm"), error);
+            go.disabled = !!name && name.value.trim() !== a.name.trim();
+        }
+    };
 }
 
 function connectComputer(existing = null, returnTarget = null, receiving = false) {
@@ -3299,7 +3347,11 @@ function passwordDialog() {
 /* ------------------------------------------------------------------ members (admin) */
 
 async function renderMembers() {
-    const admin = await api("/api/admin/overview");
+    const [admin, all] = await Promise.all([
+        api("/api/admin/overview"),
+        api("/api/admin/connections").catch(() => ({ connections: [] })),
+    ]);
+    const records = all.connections || [];
     shell();
     const active = admin.invitations.filter(
         (i) => !i.used_at && i.expires > Date.now() / 1000
@@ -3319,6 +3371,16 @@ async function renderMembers() {
       <span class="row-actions"><button class="btn small ghost" data-act="reset" data-id="${u.id}">重置密码</button>${u.id !== me.id ? `<button class="btn small ${u.enabled ? "danger-ghost" : ""}" data-act="toggle" data-id="${u.id}">${u.enabled ? "停用" : "启用"}</button>` : ""}</span></div>`
         )
         .join("")}</div></section>
+    <section class="panel"><header class="panel-head"><h2>全部电脑和智能体 <span class="count">${records.length}</span></h2><span class="hint">管理员可以删除任何成员的记录，已连接的会先断开</span></header>
+    <div class="table"><div class="tr th conn"><span>名称</span><span>归属</span><span>类型</span><span>状态</span><span></span></div>${
+        records.length
+            ? records
+                  .map(
+                      (a) => `<div class="tr conn"><span class="who"><span class="mono-avatar small ${a.kind === "device" ? "device" : ""}">${icon(a.kind === "device" ? "device" : "agent")}</span><span><strong>${esc(a.name)}</strong>${a.aid ? `<small class="mono">${esc(shortAid(a.aid))}</small>` : "<small>未连接</small>"}</span></span><span>${esc(a.owner_name || "—")}${a.owner_id === me.id ? ' <span class="tag">你</span>' : ""}</span><span>${a.kind === "device" ? "电脑" : esc(executorName(a))}</span><span>${pill(a)}</span><span class="row-actions"><button class="btn small danger-ghost" data-act="admin-delete" data-id="${esc(a.id)}">${icon("trash")}删除</button></span></div>`
+                  )
+                  .join("")
+            : '<p class="quiet-empty">还没有任何连接。</p>'
+    }</div></section>
     <section class="panel"><header class="panel-head"><h2>重置链接 <span class="count">${active.length} 个没用</span></h2><span class="hint">一次有效，24 小时过期</span></header>
     <div class="table"><div class="tr th inv"><span>用途</span><span>备注</span><span>有效期到</span><span>状态</span><span></span></div>${
         admin.invitations.length
@@ -3347,6 +3409,13 @@ async function renderMembers() {
         await api("/api/admin/users/" + u.id, "PATCH", { enabled: !u.enabled });
         await renderMembers();
         toast("已更新", "ok");
+    });
+    on("[data-act=admin-delete]", "click", (el) => {
+        const a = records.find((x) => x.id === el.dataset.id);
+        confirmDeleteRecord(a && { ...a, is_owner: a.owner_id === me.id }, async () => {
+            await renderMembers();
+            await refreshWorkspace().catch(() => {});
+        });
     });
     on("[data-act=revoke]", "click", async (el) => {
         await api("/api/admin/invitations/" + el.dataset.id, "DELETE", {});

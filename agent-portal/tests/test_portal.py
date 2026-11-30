@@ -268,6 +268,36 @@ class PortalTest(unittest.TestCase):
   finally:
    m.ASSISTANT=None
    with m.db() as c:c.execute("UPDATE agents SET visibility='private' WHERE name LIKE '公开助手'")
+ def test_connected_records_delete_in_one_step_for_owner_and_admin(self):
+  m.RATES.clear()
+  def member(name):
+   self.assertEqual(self.req('/api/auth/register','POST',{'username':name,'name':name,'password':'test-password-123'})[0],201)
+   _,_,cookie=self.req('/api/auth/login','POST',{'username':name,'password':'test-password-123'})
+   x={'cookie':cookie.split(';')[0]};x.update(self.req('/api/me',user=x)[1]);return x
+  owner=member('del-owner');other=member('del-other');boss=member('del-admin')
+  with m.db() as c:c.execute("UPDATE users SET role='admin' WHERE id=?",(boss['id'],));c.commit()
+  agent=self.new_agent(owner,'待删除智能体');aid='b'+'ae'*29;self.pair(owner,agent,aid)
+  device=self.new_device(owner,'待删除电脑');did='b'+'af'*29;self.pair(owner,device,did,'device')
+  # A non-owner, non-admin member cannot see or delete the record.
+  self.assertEqual(self.req('/api/agents/'+agent,'DELETE',{},other)[0],404)
+  self.assertEqual(self.req('/api/devices/'+device+'/disconnect','POST',{},other)[0],404)
+  # The owner deletes a connected agent in one step; the node identity is revoked.
+  self.operations.clear()
+  self.assertEqual(self.req('/api/agents/'+agent,'DELETE',{},owner)[0],200)
+  self.assertIn(('revoke',aid),self.operations)
+  self.assertEqual(self.req('/api/agents',user=owner)[1]['agents'],[])
+  # Admins list everyone's records and can delete another member's connected device.
+  self.assertEqual(self.req('/api/admin/connections',user=owner)[0],403)
+  _,listing,_=self.req('/api/admin/connections',user=boss)
+  self.assertIn(device,[x['id'] for x in listing['connections']])
+  self.assertEqual(self.req('/api/agents/'+device,'DELETE',{},boss)[0],404)
+  self.assertEqual(self.req('/api/devices/'+device,'DELETE',{},boss)[0],200)
+  self.assertIn(('revoke',did),self.operations)
+  self.assertEqual(self.req('/api/devices',user=owner)[1]['devices'],[])
+  # Admin powers stay limited to disconnect/delete: editing another member's record is refused.
+  again=self.new_agent(owner,'仍属本人')
+  self.assertEqual(self.req('/api/agents/'+again,'PATCH',{'name':'admin rename'},boss)[0],404)
+  with m.db() as c:self.assertTrue(m.one(c,"SELECT 1 FROM events WHERE action='device.deleted' AND actor=? AND subject=?",(boss['id'],device)))
  def test_graph_redacts_other_members_records(self):
   m.RATES.clear()
   def member(name):

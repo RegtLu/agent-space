@@ -173,6 +173,14 @@ def store_install_report(c,a,raw):
     c.commit()
     return {'ok':True,'report_id':rid}
 
+def release_connection(c, a):
+    """Revoke a record's node identity and clear its live state; the record itself stays."""
+    candidate=a['aid'] or (a['candidate_aid'] if a['provisioned'] else None)
+    if candidate:hub_action('revoke',candidate)
+    if a['executor']=='workbuddy':workbuddy().revoke(a)
+    c.execute('DELETE FROM interactions WHERE agent_id=?',(a['id'],))
+    c.execute('UPDATE agents SET aid=NULL,node_hash=NULL,pair_hash=NULL,candidate_aid=NULL,challenge=NULL,provisioned=0,last_seen=NULL,node_connected=0,policy_ok=0,executor_ready=0,runtime=NULL,work=NULL WHERE id=?',(a['id'],))
+
 def agent_view(a, owner, viewer=None):
     keys=['kind','executor','id','name','description','visibility','aid','enabled','last_seen','node_connected','policy_ok','executor_ready','created_at']
     v={k:a.get(k) for k in keys};v['owner_name']=owner;v['is_owner']=a.get('owner_id')==viewer
@@ -750,6 +758,11 @@ class Handler(BaseHTTPRequestHandler):
         a=one(c,'SELECT * FROM agents WHERE id=? AND owner_id=?',(aid,u['id']))
         if not a:raise Problem('Agent 不存在或没有管理权限',404)
         return a
+    def manage(self,c,u,aid):
+        # Owners manage their own records; admins may also disconnect/delete any member's record.
+        a=one(c,'SELECT * FROM agents WHERE id=?',(aid,))
+        if not a or (a['owner_id']!=u['id'] and u['role']!='admin'):raise Problem('Agent 不存在或没有管理权限',404)
+        return a
     def cookie(self,t,age=604800):return f"agent_portal_session={t}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}"+('; Secure' if BASE.startswith('https:') else '')
     def do_HEAD(self):self.dispatch('GET')
     def do_GET(self):self.dispatch('GET')
@@ -1019,9 +1032,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise Problem('接口不存在',404)
                 m=re.fullmatch(r'/api/(agents|devices)/([a-f0-9]{24})(/pair|/disconnect)?',path)
                 if m:
-                    a=self.own(c,u,m[2]);kind='device' if m[1]=='devices' else 'agent'
+                    action=m[3];kind='device' if m[1]=='devices' else 'agent'
+                    a=self.manage(c,u,m[2]) if (action=='/disconnect' and method=='POST') or (method=='DELETE' and not action) else self.own(c,u,m[2])
                     if a['kind']!=kind:raise Problem('该记录不属于此入口',404)
-                    action=m[3]
                     if action=='/pair' and method=='POST':
                         # Renew on this record. Keep its AID, active credential and pending
                         # candidate reservation; issuing a recovery link must not disconnect it.
@@ -1029,11 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
                         c.commit()
                         return self.respond({'url':BASE+'/#connect='+t,'recovery':bool(a['aid']),'kind':kind,'executor':a['executor'],'instructions':onboarding(a,t),'expires':now()+3600})
                     if action=='/disconnect' and method=='POST':
-                        candidate=a['aid'] or (a['candidate_aid'] if a['provisioned'] else None)
-                        if candidate:hub_action('revoke',candidate)
-                        if a['executor']=='workbuddy':workbuddy().revoke(a)
-                        c.execute('DELETE FROM interactions WHERE agent_id=?',(a['id'],))
-                        c.execute('UPDATE agents SET aid=NULL,node_hash=NULL,pair_hash=NULL,candidate_aid=NULL,challenge=NULL,provisioned=0,last_seen=NULL,node_connected=0,policy_ok=0,executor_ready=0,runtime=NULL,work=NULL WHERE id=?',(a['id'],));event(c,u['id'],kind+'.disconnected',a['id'])
+                        release_connection(c,a);event(c,u['id'],kind+'.disconnected',a['id'])
                         return self.respond({'ok':True})
                     if method=='PATCH' and not action:
                         if 'kind' in d and d['kind']!=kind:raise Problem('不能通过修改设置改变记录类型')
@@ -1049,8 +1058,10 @@ class Handler(BaseHTTPRequestHandler):
                         if kind=='device' or not isinstance(share,bool):raise Problem('请检查输入')
                         c.execute('UPDATE agents SET name=?,description=?,visibility=?,executor=?,share_content=?,updated_at=? WHERE id=?',(name,desc,vis,executor,share,now(),a['id']));event(c,u['id'],kind+'.updated',a['id']);return self.respond({'ok':True})
                     if method=='DELETE' and not action:
-                        if a['aid'] or a['candidate_aid']:raise Problem('请先断开节点，再删除记录',409)
-                        c.execute('DELETE FROM agents WHERE id=?',(a['id'],));return self.respond({'ok':True})
+                        # One step: revoke the live credential (if any), then remove the record and its history.
+                        if a['aid'] or a['candidate_aid'] or a['node_hash'] or a['pair_hash']:release_connection(c,a)
+                        c.execute('DELETE FROM agents WHERE id=?',(a['id'],));event(c,u['id'],kind+'.deleted',a['id'])
+                        return self.respond({'ok':True,'id':a['id']})
                 if path.startswith('/api/admin/'):
                     if u['role']!='admin':raise Problem('需要管理员权限',403)
                     if path=='/api/admin/workbuddy-app':
@@ -1061,6 +1072,10 @@ class Handler(BaseHTTPRequestHandler):
                         users=[dict(x) for x in c.execute("SELECT u.id,u.username,u.name,u.role,u.enabled,u.created_at,SUM(CASE WHEN a.kind='agent' THEN 1 ELSE 0 END) agents,SUM(CASE WHEN a.kind='device' THEN 1 ELSE 0 END) devices FROM users u LEFT JOIN agents a ON a.owner_id=u.id GROUP BY u.id ORDER BY u.created_at")]
                         invs=[dict(x) for x in c.execute('SELECT id,kind,label,created_at,expires,used_at FROM invitations WHERE kind != ? ORDER BY created_at DESC LIMIT 30',('setup',))]
                         return self.respond({'users':users,'invitations':invs})
+                    if path=='/api/admin/connections' and method=='GET':
+                        owners={r['id']:r['name'] for r in c.execute('SELECT id,name FROM users')}
+                        rows=[agent_view(dict(r),owners.get(r['owner_id'],''),u['id'])|{'owner_id':r['owner_id']} for r in c.execute('SELECT * FROM agents ORDER BY owner_id,kind,created_at')]
+                        return self.respond({'connections':rows})
                     if path=='/api/admin/invitations' and method=='POST':
                         kind=d.get('kind','join');target=d.get('target');label=str(d.get('label','团队成员'))[:60]
                         if kind not in ['join','reset']:raise Problem('链接类型错误')

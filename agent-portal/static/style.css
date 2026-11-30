@@ -1941,6 +1941,62 @@ dialog::backdrop {
     color: var(--text-2);
     font-size: 13.5px;
 }
+.danger-zone .danger-title {
+    margin: 0 0 6px;
+    color: var(--danger, #ff9a80);
+    font-weight: 600;
+}
+.danger-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 0;
+}
+.danger-row + .danger-row {
+    border-top: 1px solid var(--line);
+}
+.danger-row p {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+}
+.danger-row strong {
+    color: var(--text);
+    font-size: 14px;
+}
+.delete-effects {
+    margin: 0 0 6px;
+    padding-left: 18px;
+    color: var(--text-2);
+    font-size: 14px;
+    line-height: 1.7;
+}
+.delete-effects strong {
+    color: #ff9a80;
+}
+.icon-btn.danger-icon:hover,
+.icon-btn.danger-icon:focus-visible {
+    color: #ff9a80;
+    background: rgba(255, 120, 90, 0.12);
+}
+.mono-avatar.small {
+    width: 28px;
+    height: 28px;
+}
+.tr.conn {
+    grid-template-columns: 2fr 1fr 1fr 1.2fr 0.9fr;
+}
+@media (max-width: 760px) {
+    .tr.conn {
+        grid-template-columns: 1fr auto auto;
+    }
+    .tr.conn > span:nth-child(2),
+    .tr.conn > span:nth-child(3) {
+        display: none;
+    }
+}
 .pw {
     position: relative;
     display: block;
