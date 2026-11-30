@@ -8,6 +8,28 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace ANetDesktop {
+ public static class DesktopLog {
+  static readonly object gate=new object();
+  public static string FilePath {get{try{return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ANetDesktop","logs","desktop.log");}catch{return "";}}}
+  public static void Write(string context,Exception error){
+   try{
+    string path=FilePath;if(path=="")return;
+    lock(gate){
+     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+     var info=new FileInfo(path);
+     if(info.Exists&&info.Length>1048576){string old=path+".1";if(File.Exists(old))File.Delete(old);File.Move(path,old);}
+     string text=DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+" ["+context+"] "+(error==null?"":error.GetType().Name+": "+error.Message)+Environment.NewLine;
+     File.AppendAllText(path,text,new UTF8Encoding(false));
+    }
+   }catch{}
+  }
+  public static string FirstLine(Exception error){
+   if(error==null||String.IsNullOrEmpty(error.Message))return "";
+   string line=error.Message.Replace("\r","").Split('\n')[0].Trim();
+   if(line.StartsWith("{",StringComparison.Ordinal))return "";
+   return line.Length>120?line.Substring(0,120)+"…":line;
+  }
+ }
  public static class Data {
   public static JavaScriptSerializer Json {get{return new JavaScriptSerializer{MaxJsonLength=1048576};}}
   public static string Text(Dictionary<string,object> d,string k){object v;return d!=null&&d.TryGetValue(k,out v)&&v!=null?Convert.ToString(v):"";}

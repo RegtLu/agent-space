@@ -211,39 +211,65 @@ namespace ANetSetup {
   }
   sealed class Wizard:Form {
    readonly Button install=new Button(),repair=new Button(),uninstall=new Button(),rollback=new Button(),open=new Button();
+   readonly LinkLabel advanced=new LinkLabel();
    readonly Label detail=new Label();
    readonly ProgressBar bar=new ProgressBar();
    public Wizard(){Text="ANet Desktop 安装";Size=new Size(660,465);StartPosition=FormStartPosition.CenterScreen;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;BackColor=Color.FromArgb(14,22,39);ForeColor=Color.White;Font=new Font("Microsoft YaHei UI",10);
     var title=new Label{Text="连接你的智能体网络",Font=new Font("Microsoft YaHei UI",23,FontStyle.Bold),Location=new Point(36,28),AutoSize=true};Controls.Add(title);
     detail.Text="一次安装，准备 Python、ANet 与任务服务。\r\n已有节点、任务记录和来源绑定会保留。\r\n\r\n首次运行需要完成官方账号登录。\r\n安装程序未签名；上游依赖按官方签名或 SHA-256 核验。";detail.SetBounds(38,96,570,158);detail.ForeColor=Color.FromArgb(176,192,218);Controls.Add(detail);
     bar.SetBounds(38,262,570,12);bar.Style=ProgressBarStyle.Blocks;bar.Value=0;bar.Visible=false;Controls.Add(bar);
-    SetupButton(install,"安装并准备",36,294);SetupButton(repair,"修复",190,294);SetupButton(rollback,"回滚前端",300,294);SetupButton(uninstall,"卸载前端",430,294);SetupButton(open,"打开客户端",36,346);open.Enabled=false;
-    install.Click+=async(s,e)=>await Action("install");repair.Click+=async(s,e)=>await Action("repair");rollback.Click+=async(s,e)=>await Action("rollback");uninstall.Click+=async(s,e)=>await Action("uninstall");
+    SetupButton(install,"安装并准备",36,294);SetupButton(repair,"修复",190,294);SetupButton(open,"打开客户端",36,346);open.Enabled=false;
+    // Destructive actions live in a collapsed, low-emphasis "高级" group and always ask for confirmation.
+    advanced.Text="高级选项 ▸";advanced.AutoSize=true;advanced.Location=new Point(310,302);advanced.LinkColor=Color.FromArgb(150,166,194);advanced.ActiveLinkColor=Color.White;advanced.LinkBehavior=LinkBehavior.HoverUnderline;Controls.Add(advanced);
+    SetupGhostButton(rollback,"回滚前端",420,296);SetupGhostButton(uninstall,"卸载前端",515,296);rollback.Visible=false;uninstall.Visible=false;
+    advanced.LinkClicked+=(s,e)=>{bool show=!rollback.Visible;rollback.Visible=show;uninstall.Visible=show;advanced.Text=show?"高级选项 ▾":"高级选项 ▸";};
+    install.Click+=async(s,e)=>await Action("install");repair.Click+=async(s,e)=>await Action("repair");
+    rollback.Click+=async(s,e)=>{if(Confirm("回滚会把客户端前端恢复到上一个版本，当前版本的界面更新将被撤销（节点设置与任务记录会保留）。\r\n\r\n确定要回滚吗？","回滚前端"))await Action("rollback");};
+    uninstall.Click+=async(s,e)=>{if(Confirm("卸载会移除 ANet 桌面客户端前端，之后需要重新运行安装程序才能使用（节点设置与任务服务会保留）。\r\n\r\n确定要卸载吗？","卸载前端"))await Action("uninstall");};
     open.Click+=(s,e)=>{string current=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ANetDesktop/current.json");var r=Read(current);string front=Program.Text(r,"frontend_root");Process.Start(new ProcessStartInfo(Path.Combine(front,"ANetDesktop.exe"),"--runtime "+Quote(Path.Combine(front,"install/runtime.json"))){UseShellExecute=true});Close();};
    }
-   void SetupButton(Button b,string text,int x,int y){b.Text=text;b.SetBounds(x,y,text.Length>4?145:105,36);b.BackColor=Color.FromArgb(39,87,184);b.ForeColor=Color.White;b.FlatStyle=FlatStyle.Flat;Controls.Add(b);}
+    void SetupButton(Button b,string text,int x,int y){b.Text=text;b.SetBounds(x,y,text.Length>4?145:105,36);b.BackColor=Color.FromArgb(39,87,184);b.ForeColor=Color.White;b.FlatStyle=FlatStyle.Flat;Controls.Add(b);}
+    void SetupGhostButton(Button b,string text,int x,int y){b.Text=text;b.SetBounds(x,y,88,28);b.Font=new Font("Microsoft YaHei UI",9);b.BackColor=Color.FromArgb(14,22,39);b.ForeColor=Color.FromArgb(176,192,218);b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderColor=Color.FromArgb(70,86,116);Controls.Add(b);}
+    bool Confirm(string message,string title){return MessageBox.Show(this,message,"ANet · "+title,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes;}
+    static string Describe(Dictionary<string,object> result,string action,double seconds){
+     string state=Text(result,"state"),release=Text(result,"release"),reason=Text(result,"reason");
+     bool readableReason=reason!=""&&System.Text.RegularExpressions.Regex.IsMatch(reason,@"[一-鿿]");
+     switch(state){
+      case "installed":return String.Format("客户端与依赖已安装完成（耗时 {0:0.0}s{1}）。\r\n点击下方「打开客户端」即可登录并连接。\r\n已有节点设置与任务记录均已完整保留。",seconds,release==""?"":"，版本 "+release);
+      case "rolled_back":return Text(result,"failed_release")!=""?String.Format("新版本 {0} 启动未成功，已自动恢复到版本 {1}。\r\n节点设置与任务记录均已保留，可稍后再试安装。",Text(result,"failed_release"),release):String.Format("已回滚到版本 {0}。\r\n节点设置与任务记录均已保留。",release==""?"上一版本":release);
+      case "needs_service_rollback_plan":return "暂时无法回滚：任务服务的版本需要先单独处理，本次没有做任何更改。"+(readableReason?"\r\n"+reason:"")+(release==""?"":"\r\n当前版本："+release);
+      case "uninstalled":return "客户端前端已卸载。节点设置与任务服务均已保留。\r\n如需再次使用，重新运行安装程序即可。";
+      case "failed":return (action=="uninstall"?"卸载":action=="rollback"?"回滚":action=="repair"?"修复":"安装")+"未完成。"+(readableReason?"\r\n原因："+reason:(reason==""?"":"\r\n错误代码："+(reason.Length>120?reason.Substring(0,120)+"…":reason)))+"\r\n可点击「修复」重试；已有节点设置不会受影响。";
+      default:return "操作已结束"+(state==""?"。":"（状态："+state+"）。")+(readableReason?"\r\n"+reason:"");
+     }
+    }
    async Task Action(string action){
     foreach(Control c in Controls)if(c is Button)c.Enabled=false;
     var sw=Stopwatch.StartNew();
-    bar.Visible=true;bar.Style=ProgressBarStyle.Marquee;bar.MarqueeAnimationSpeed=28;
-    var tick=new Timer{Interval=500};
-    tick.Tick+=(s,e)=>{
-     int sec=(int)sw.Elapsed.TotalSeconds;
-     string stage=sec<12?"1/3 正在校验并解压内置运行环境":(sec<32?"2/3 正在部署客户端与智能体组件":"3/3 正在校验本地连接服务与启动项");
-     detail.Text=String.Format("{0}（已用 {1}s）…\r\n请保留此窗口，正在后台高速处理中，不会卡住。",stage,sec);
-    };
-    tick.Start();
-    detail.Text="1/3 正在校验并解压内置运行环境（已用 0s）…\r\n请保留此窗口，正在后台高速处理中，不会卡住。";
+     bar.Visible=true;bar.Style=ProgressBarStyle.Marquee;bar.MarqueeAnimationSpeed=28;
+     // The engine reports only a final result, so show honest elapsed time instead of invented stages.
+     string verb=action=="uninstall"?"正在卸载":action=="rollback"?"正在回滚":action=="repair"?"正在修复":"正在安装";
+     var tick=new Timer{Interval=500};
+     tick.Tick+=(s,e)=>{
+      detail.Text=String.Format("{0}（已用 {1}s）…\r\n通常需要 1–3 分钟，请保留此窗口。",verb,(int)sw.Elapsed.TotalSeconds);
+     };
+     tick.Start();
+     detail.Text=verb+"（已用 0s）…\r\n通常需要 1–3 分钟，请保留此窗口。";
     try{
      string value=await Task.Run(()=>Engine(action,new[]{"--start-services"}));
      tick.Stop();bar.Style=ProgressBarStyle.Continuous;bar.Value=100;
-     var result=Json.Deserialize<Dictionary<string,object>>(value);
-     detail.Text=Text(result,"state")=="installed"?String.Format("客户端与依赖已安装完成（耗时 {0:0.0}s）。\r\n点击下方「打开客户端」即可登录并连接。\r\n已有节点设置与任务记录均已完整保留。",sw.Elapsed.TotalSeconds):value;
-     open.Enabled=action!="uninstall";
-    }catch(Exception ex){
-     tick.Stop();bar.Visible=false;
-     detail.Text="安装未确认完成：\r\n"+ex.Message;
-    }finally{
+      Dictionary<string,object> result=null;try{result=Json.Deserialize<Dictionary<string,object>>(value);}catch{}
+      if(result==null)result=new Dictionary<string,object>();
+      string state=Text(result,"state");
+      detail.Text=Describe(result,action,sw.Elapsed.TotalSeconds);
+      open.Enabled=state=="installed"||state=="rolled_back";
+     }catch(Exception ex){
+      tick.Stop();bar.Visible=false;
+      Dictionary<string,object> failure=null;
+      try{if(ex.Message.TrimStart().StartsWith("{",StringComparison.Ordinal))failure=Json.Deserialize<Dictionary<string,object>>(ex.Message);}catch{}
+      if(failure!=null)detail.Text=Describe(failure,action,sw.Elapsed.TotalSeconds);
+      else detail.Text=(action=="uninstall"?"卸载":action=="rollback"?"回滚":action=="repair"?"修复":"安装")+"未确认完成。"+(ex.Message==""?"":"\r\n错误代码："+(ex.Message.Length>120?ex.Message.Substring(0,120)+"…":ex.Message))+"\r\n可点击「修复」重试；已有节点设置不会受影响。";
+     }finally{
      tick.Dispose();
      install.Enabled=repair.Enabled=rollback.Enabled=uninstall.Enabled=true;
     }

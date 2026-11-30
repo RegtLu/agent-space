@@ -45,6 +45,11 @@ namespace ANetDesktop {
   readonly List<SparkItem> activeSparks=new List<SparkItem>();
   double dustW,dustH;
   DispatcherTimer graphTimer,chatTimer,fxTimer;
+  readonly ScaleTransform mapScale=new ScaleTransform(1.0,1.0);
+  readonly TranslateTransform mapPan=new TranslateTransform(0.0,0.0);
+  bool mapDragging,mapDragMoved;
+  Point mapDragStart,mapPanStart;
+  string mapSearch="",firstSearchTag="";
 
   void InitNetworkMap(){
    Click("GraphRefresh",()=>RefreshGraph(true));
@@ -54,6 +59,9 @@ namespace ANetDesktop {
    Click("ChatExpand",()=>{ToggleChatWideMode();return Task.FromResult(true);});
    Click("ChatNewThread",()=>selectedAgentId==""?Task.FromResult(true):OpenAgentById(selectedAgentId,true,null));
    Click("ChatSend",SendChatMessage);
+   Click("ChatRefresh",RefreshChat);
+   Click("ChatRetry",RetryLastSend);
+   Click("GraphZoomReset",()=>{ResetMapView();return Task.FromResult(true);});
    Click("ChatAttach",()=>{PickChatAttachments();return Task.FromResult(true);});
    DataObject.AddPastingHandler(Find<TextBox>("ChatInput"),OnChatInputPaste);
    var chatPanelEl=Find<Border>("ChatPanel");
@@ -91,10 +99,47 @@ namespace ANetDesktop {
      RenderBackdropField();
     }
    };
-   Find<Canvas>("GraphCanvas").MouseLeftButtonDown+=(s,e)=>{
-    if(e.OriginalSource==Find<Canvas>("GraphCanvas")&&mapFocusKey!=""){
-     SetMapFocus("");
-    }
+   // Zoom (mouse wheel, anchored at the cursor) and pan (drag empty space) share one transform for nodes and sparks.
+   var mapTransform=new TransformGroup();
+   mapTransform.Children.Add(mapScale);
+   mapTransform.Children.Add(mapPan);
+   Find<Canvas>("GraphCanvas").RenderTransform=mapTransform;
+   Find<Canvas>("MapSparkCanvas").RenderTransform=mapTransform;
+   stage.MouseWheel+=(s,e)=>{
+    if(currentGraph==null)return;
+    Point p=e.GetPosition(stage);
+    double old=mapScale.ScaleX;
+    double next=Clamp(old*(e.Delta>0?1.15:1.0/1.15),0.5,3.0);
+    e.Handled=true;
+    if(Math.Abs(next-old)<0.0001)return;
+    double cx=(p.X-mapPan.X)/old,cy=(p.Y-mapPan.Y)/old;
+    mapScale.ScaleX=next;mapScale.ScaleY=next;
+    mapPan.X=p.X-cx*next;mapPan.Y=p.Y-cy*next;
+    HideMapTooltip();
+   };
+   stage.MouseLeftButtonDown+=(s,e)=>{
+    if(!Object.ReferenceEquals(e.OriginalSource,Find<Canvas>("GraphCanvas"))&&!Object.ReferenceEquals(e.OriginalSource,stage))return;
+    mapDragging=true;mapDragMoved=false;
+    mapDragStart=e.GetPosition(stage);
+    mapPanStart=new Point(mapPan.X,mapPan.Y);
+    stage.CaptureMouse();
+   };
+   stage.MouseLeftButtonUp+=(s,e)=>{
+    if(!mapDragging)return;
+    bool moved=mapDragMoved;
+    mapDragging=false;mapDragMoved=false;
+    stage.ReleaseMouseCapture();
+    if(!moved&&mapFocusKey!="")SetMapFocus("");
+   };
+   stage.LostMouseCapture+=(s,e)=>{mapDragging=false;};
+   var search=Find<TextBox>("GraphSearch");
+   search.TextChanged+=(s,e)=>{
+    mapSearch=search.Text.Trim();
+    Find<TextBlock>("GraphSearchHint").Visibility=search.Text==""?Visibility.Visible:Visibility.Collapsed;
+    if(currentGraph!=null)DrawGraphCanvas();
+   };
+   search.KeyDown+=(s,e)=>{
+    if(e.Key==Key.Enter){e.Handled=true;FocusFirstSearchMatch();}
    };
 
    Find<TextBox>("ChatInput").PreviewKeyDown+=(s,e)=>{
@@ -113,7 +158,7 @@ namespace ANetDesktop {
     graphTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(5)};
     graphTimer.Tick+=async(s,e)=>{if(!closing&&page=="Network"&&!graphFetching)await RefreshGraph(false);};
     chatTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(750)};
-    chatTimer.Tick+=async(s,e)=>{if(!closing&&page=="Network"&&selectedConvId!=""&&!chatFetching)await PollCurrentChat();};
+    chatTimer.Tick+=async(s,e)=>{if(!closing&&page=="Network"&&selectedConvId!=""&&!chatFetching)await PollCurrentChat(false);};
     fxTimer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(45)};
     fxTimer.Tick+=(s,e)=>{if(!closing&&page=="Network"&&currentGraph!=null)TickMapEffects(0.045);};
    }
@@ -147,6 +192,7 @@ namespace ANetDesktop {
   void CloseChatPanel(){
    if(chatTimer!=null)chatTimer.Stop();
    selectedAgentId="";selectedConvId="";currentThread=null;lastRenderedChatKey="";agentConversations.Clear();
+   ResetChatRenderCache();
    var col=Find<ColumnDefinition>("ChatColumn");
    col.MinWidth=0;col.Width=new GridLength(0);
    Find<ColumnDefinition>("SplitterColumn").Width=new GridLength(0);
@@ -182,6 +228,20 @@ namespace ANetDesktop {
    col.Width=new GridLength(Math.Round(target));
   }
 
+  void ResetMapView(){
+   mapScale.ScaleX=1.0;mapScale.ScaleY=1.0;mapPan.X=0.0;mapPan.Y=0.0;
+   HideMapTooltip();
+  }
+  void FocusFirstSearchMatch(){
+   if(mapSearch=="")return;
+   if(firstSearchTag!=""){
+    foreach(UIElement child in Find<Canvas>("GraphCanvas").Children){
+     var fe=child as FrameworkElement;
+     if(fe!=null&&firstSearchTag.Equals(fe.Tag)){fe.Focus();return;}
+    }
+   }
+   Notice("没有找到名称包含「"+mapSearch+"」的节点。",true);
+  }
   public void SetMapFocus(string key){
    mapFocusKey=key??"";
    HideMapTooltip();
@@ -217,6 +277,7 @@ namespace ANetDesktop {
     }
     if(Data.Flag(res,"ok")||st=="ready"){
      currentGraph=Data.Child(res,"graph");
+     string graphPortal=Data.Text(res,"portal");if(graphPortal!=""&&portalBaseUrl=="")portalBaseUrl=graphPortal;
      Find<Border>("GraphLockedOverlay").Visibility=Visibility.Collapsed;
      Find<TextBlock>("GraphSyncTime").Text=DateTime.Now.ToString("HH:mm:ss");
      DrawGraphCanvas();
@@ -225,8 +286,9 @@ namespace ANetDesktop {
     }
     if(showNotice)Notice(Data.Text(res,"message"),true);
     return false;
-   }catch{
-    if(showNotice)Notice("暂时无法刷新连接图，请检查网络后重试。",true);
+    }catch(Exception ex){
+     DesktopLog.Write("portal.graph",ex);
+     if(showNotice)Notice("暂时无法刷新连接图，请检查网络后重试。",true);
     return false;
    }finally{graphFetching=false;}
   }
@@ -604,6 +666,11 @@ namespace ANetDesktop {
    var stage=Find<Grid>("MapStageGrid");
    Point p=e.GetPosition(stage);
    ptrX=p.X;ptrY=p.Y;ptrInside=true;
+   if(mapDragging){
+    double dx=p.X-mapDragStart.X,dy=p.Y-mapDragStart.Y;
+    if(!mapDragMoved&&Math.Abs(dx)+Math.Abs(dy)>4.0)mapDragMoved=true;
+    if(mapDragMoved){mapPan.X=mapPanStart.X+dx;mapPan.Y=mapPanStart.Y+dy;HideMapTooltip();return;}
+   }
    if(Find<Border>("MapTooltip").Visibility==Visibility.Visible){
     PositionTooltip(p);
    }
@@ -672,12 +739,18 @@ namespace ANetDesktop {
      }
     }
    }
-   return "Agent Space";
+   return "智能体网络";
   }
 
   void DrawGraphCanvas(){
    var canvas=Find<Canvas>("GraphCanvas");
+   // Remember which node/member owns keyboard focus so the periodic redraw does not drop it.
+   string refocusTag=null;
+   var focusedEl=Keyboard.FocusedElement as FrameworkElement;
+   if(focusedEl!=null&&Object.ReferenceEquals(focusedEl.Parent,canvas)&&focusedEl.Tag is string)refocusTag=(string)focusedEl.Tag;
    canvas.Children.Clear();
+   firstSearchTag="";
+   int searchMatches=0;
    cachedLiveCurves.Clear();
    activeSparks.Clear();
    if(currentGraph==null)return;
@@ -825,7 +898,7 @@ namespace ANetDesktop {
    hubWrap.Children.Add(hubCore);
    hubWrap.MouseEnter+=(s,e)=>{
     hoverHub=true;hoverMemberKey="";hoverNodeRef="";
-    ShowMapTooltip("Agent Space · 智能体网络",String.Format("{0} 位成员 · {1} 个智能体在线",cachedGeo.Count,onlineAgents),linksList.Count>0?String.Format("最近记录 {0} 条跨节点交互",linksList.Count):"",mapFocusKey!=""?"点击返回全部成员视图":"点击任意发光绿色节点直接对话");
+     ShowMapTooltip("ANet · 智能体网络",String.Format("{0} 位成员 · {1} 个智能体在线",cachedGeo.Count,onlineAgents),linksList.Count>0?String.Format("最近记录 {0} 条跨节点交互",linksList.Count):"",mapFocusKey!=""?"点击返回全部成员视图":"点击任意发光绿色节点直接对话");
    };
    hubWrap.MouseLeave+=(s,e)=>{hoverHub=false;HideMapTooltip();};
    hubWrap.MouseLeftButtonDown+=(s,e)=>{if(mapFocusKey!=""){e.Handled=true;SetMapFocus("");}};
@@ -857,7 +930,11 @@ namespace ANetDesktop {
      bool chatReady=kind=="agent"&&!redacted&&Data.Flag(n,"receive_ready")&&status=="ready";
      bool isSelected=!String.IsNullOrEmpty(nid)&&nid==selectedAgentId;
      if(isSelected&&activeChatBusy)working=true;
-     bool nodeHot=hoverNodeRef==nRef||isSelected;
+     bool searchHit=mapSearch!=""&&!redacted&&displayName.IndexOf(mapSearch,StringComparison.OrdinalIgnoreCase)>=0;
+     bool nodeHot=hoverNodeRef==nRef||isSelected||searchHit;
+     double nodeOpacity=mapSearch!=""&&!searchHit?memOpacity*0.35:memOpacity;
+     string nodeTag="node:"+(nid!=""?nid:nRef);
+     if(searchHit){searchMatches++;if(firstSearchTag=="")firstSearchTag=nodeTag;}
      string tone=isSelected&&activeChatBusy?"busy":NodeTone(n);
      string colorHex=ToneHex(tone,redacted);
 
@@ -873,7 +950,9 @@ namespace ANetDesktop {
      canvas.Children.Add(spoke);
 
      // Luminous Orb Button (30x30 hit target)
-     var btn=BuildOrbButton(displayName,kind,status,working,chatReady,isSelected,nodeHot,redacted,colorHex,memOpacity);
+     var btn=BuildOrbButton(displayName,kind,status,working,chatReady,isSelected,nodeHot,redacted,colorHex,nodeOpacity);
+     btn.Tag=nodeTag;
+     string a11yStatus=redacted?"私有节点":StatusChinese(status,working);
      string ownerLabel=it.IsMe?"我接入的":it.Name;
      string tipMeta=String.Format("{0} · {1} · {2}",ExecutorLabel(n),StatusChinese(status,working),ownerLabel);
      string tipHint=redacted?"私有节点，仅所有者可见详情":(chatReady?"点击直接对话办事":(kind=="device"?"已连接电脑（发起端，不接收对话）":"当前不可对话，等待设备上线就绪"));
@@ -891,8 +970,17 @@ namespace ANetDesktop {
       if(hoverNodeRef==capNRef){hoverNodeRef="";hoverMemberKey="";HideMapTooltip();}
      };
 
+     if(it.IsMe&&!capRedacted&&nid!=""){
+      // Deleting devices/agents is only offered via the portal; the desktop node token never gets delete power.
+      var manageMenu=new ContextMenu();
+      var manageItem=new MenuItem{Header="在门户中管理 / 删除"};
+      manageItem.Click+=(s,e)=>OpenPortalManage();
+      manageMenu.Items.Add(manageItem);
+      btn.ContextMenu=manageMenu;
+      capHint+=" · 右键可在门户中管理 / 删除";
+     }
      if(!capRedacted&&nid!=""){
-      AutomationProperties.SetName(btn,"节点 "+displayName);
+      AutomationProperties.SetName(btn,"节点 "+displayName+"，"+a11yStatus);
       btn.Click+=(s,e)=>{
        if(capChat){
         Point mePt=cachedMemberPos.ContainsKey(capMKey)?cachedMemberPos[capMKey]:new Point(cachedCx,cachedCy);
@@ -906,7 +994,7 @@ namespace ANetDesktop {
        }
       };
      }else{
-      AutomationProperties.SetName(btn,"节点 "+displayName);
+      AutomationProperties.SetName(btn,"节点 "+displayName+"，"+a11yStatus);
       btn.Click+=(s,e)=>Notice("这是其他成员未公开的私有节点，仅所有者本人可查看和调用。");
      }
 
@@ -987,6 +1075,7 @@ namespace ANetDesktop {
     mBtnTpl.VisualTree=new FrameworkElementFactory(typeof(ContentPresenter));
     var mBtn=new Button{Template=mBtnTpl,Content=headGrid,Background=Brushes.Transparent,BorderThickness=new Thickness(0),Padding=new Thickness(0),MinHeight=0};
     AutomationProperties.SetName(mBtn,"成员 "+it.Name);
+    mBtn.Tag="member:"+it.Key;
 
     string mCapKey=it.Key,mCapName=it.Name+(it.IsMe?" · 我":"");
     int mAg=0,mDev=0,mOn=0;
@@ -1038,6 +1127,17 @@ namespace ANetDesktop {
     canvas.Children.Add(lb.El);
    }
 
+   if(mapSearch!="")Find<TextBlock>("GraphSummary").Text+=searchMatches>0?String.Format(" · 匹配 {0} 个节点",searchMatches):" · 没有匹配的节点";
+   if(refocusTag!=null){
+    foreach(UIElement child in canvas.Children){
+     var fe=child as FrameworkElement;
+     if(fe!=null&&refocusTag.Equals(fe.Tag)){
+      var target=fe;
+      window.Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(()=>{if(target.IsVisible)target.Focus();}));
+      break;
+     }
+    }
+   }
    // Seed deterministic live spark on initial draw so live links visibly glow
    if(cachedLiveCurves.Count>0&&activeSparks.Count==0){
     SpawnSpark(cachedLiveCurves[0],ParseHex("#38E8C6"),0.65,1.9,0.92,testing?0.58:0.08);
@@ -1076,6 +1176,10 @@ namespace ANetDesktop {
   Button BuildOrbButton(string name,string kind,string status,bool working,bool chatReady,bool selected,bool hot,bool redacted,string colorHex,double opacity){
    var grid=new Grid{Width=30,Height=30,Background=Brushes.Transparent,Opacity=opacity};
    Color c=ParseHex(colorHex);
+   // Non-colour status cues: offline = hollow core + dashed ring, pending = "!" badge, working = "⋯" badge.
+   string statusCn=StatusChinese(status,working);
+   bool offline=!redacted&&statusCn=="离线";
+   bool pending=!redacted&&!working&&(statusCn=="待授权"||statusCn=="待就绪"||statusCn=="连接中");
    double coreD=chatReady||working||selected?12.0:(kind=="device"?8.5:9.5);
    if(redacted)coreD=7.5;
    if(hot||selected)coreD+=2.5;
@@ -1091,26 +1195,36 @@ namespace ANetDesktop {
      HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false
     });
    }else{
-    grid.Children.Add(new Ellipse{
+    var ring=new Ellipse{
      Width=coreD+6.0,Height=coreD+6.0,
-     Stroke=Solid(Color.FromArgb((byte)(redacted?36:64),c.R,c.G,c.B)),
+     Stroke=Solid(Color.FromArgb((byte)(redacted?36:(offline?140:64)),c.R,c.G,c.B)),
      StrokeThickness=1.0,
      HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false
-    });
+    };
+    if(offline)ring.StrokeDashArray=new DoubleCollection{2,2};
+    grid.Children.Add(ring);
    }
 
    // Jewel core orb
    var core=new Ellipse{
     Width=coreD,Height=coreD,
-    Fill=Solid(redacted?Color.FromArgb(140,c.R,c.G,c.B):c),
-    Stroke=Brush(selected||hot?"#FFFFFF":"#22FFFFFF"),
-    StrokeThickness=selected||hot?1.6:0.8,
+    Fill=offline?Brushes.Transparent:Solid(redacted?Color.FromArgb(140,c.R,c.G,c.B):c),
+    Stroke=offline?Solid(Color.FromArgb(230,c.R,c.G,c.B)):Brush(selected||hot?"#FFFFFF":"#22FFFFFF"),
+    StrokeThickness=offline?1.6:(selected||hot?1.6:0.8),
     HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false
    };
    if(chatReady||working||selected){
     core.Effect=new DropShadowEffect{Color=selected?ParseHex("#FF5B36"):c,BlurRadius=12,ShadowDepth=0,Opacity=0.75};
    }
    grid.Children.Add(core);
+   if(pending||working){
+    grid.Children.Add(new TextBlock{
+     Text=working?"⋯":"!",FontSize=9,FontWeight=FontWeights.Bold,
+     Foreground=Brush(working?"#E9D5FF":"#FFE4B5"),
+     HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Top,
+     Margin=new Thickness(0,0,1,0),IsHitTestVisible=false,Effect=null
+    });
+   }
 
    var tpl=new ControlTemplate(typeof(Button));
    tpl.VisualTree=new FrameworkElementFactory(typeof(ContentPresenter));
@@ -1269,6 +1383,8 @@ namespace ANetDesktop {
   }
 
   public async Task<bool> OpenAgentById(string agentId,bool newThread,string targetConvId=null){
+   if(agentId!=selectedAgentId||newThread||!String.IsNullOrEmpty(targetConvId)){chatStatusError="";lastFailedSend=null;Find<Button>("ChatRetry").Visibility=Visibility.Collapsed;}
+   forceChatScroll=true;
    selectedAgentId=agentId;
    if(currentGraph!=null){
     foreach(var m in Data.Rows(currentGraph,"members"))foreach(var n in Data.Rows(m,"nodes"))if(Data.Text(n,"id")==agentId){
@@ -1287,13 +1403,15 @@ namespace ANetDesktop {
     var req=new Dictionary<string,object>{{"action","portal.open_agent_chat"},{"agent_id",agentId},{"new_thread",newThread}};
     if(!String.IsNullOrEmpty(targetConvId))req["conversation_id"]=targetConvId;
     var res=await ExchangeBg(req);
-    if(!Data.Flag(res,"ok")){
-     Find<TextBlock>("ChatStatusText").Text=Data.Text(res,"message");
-     return false;
-    }
+     if(!Data.Flag(res,"ok")){
+      string msg=Data.Text(res,"message");
+      SetChatError(msg==""?"加载对话未成功，可点「刷新」重试。":msg);
+      return false;
+     }
     agentConversations.Clear();
     foreach(var c in Data.Rows(res,"conversations"))agentConversations.Add(c);
     var thread=Data.Child(res,"thread");
+    chatStatusError="";
     if(thread!=null){
      selectedConvId=Data.Text(thread,"id");
      RenderThreadSelector();
@@ -1302,8 +1420,9 @@ namespace ANetDesktop {
     }
     Find<TextBox>("ChatInput").Focus();
     return true;
-   }catch{
-    Find<TextBlock>("ChatStatusText").Text="加载对话失败，请稍后重试。";
+   }catch(Exception ex){
+    DesktopLog.Write("portal.open_agent_chat",ex);
+    SetChatError("加载对话失败，请检查网络后点「刷新」重试。");
     return false;
    }
   }
@@ -1360,8 +1479,8 @@ namespace ANetDesktop {
    }
   }
 
-  async Task PollCurrentChat(){
-   if(chatFetching||selectedConvId=="")return;
+  async Task<bool> PollCurrentChat(bool report){
+   if(chatFetching||selectedConvId=="")return false;
    chatFetching=true;
    try{
     var res=await ExchangeBg(new Dictionary<string,object>{{"action","portal.conversation"},{"conversation_id",selectedConvId}});
@@ -1371,9 +1490,26 @@ namespace ANetDesktop {
       RenderChatThread(thread);
       SyncChatTimer(thread);
      }
+     return true;
     }
-   }catch{}
+    if(report){string msg=Data.Text(res,"message");SetChatError("刷新对话未成功"+(msg==""?"":"："+msg)+"。");}
+    return false;
+   }catch(Exception ex){
+    if(report){DesktopLog.Write("portal.conversation",ex);SetChatError("暂时无法刷新对话，请检查网络后再点「刷新」。");}
+    return false;
+   }
    finally{chatFetching=false;}
+  }
+
+  async Task<bool> RefreshChat(){
+   if(selectedAgentId=="")return false;
+   if(selectedConvId=="")return await OpenAgentById(selectedAgentId,false,null);
+   if(chatFetching){Find<TextBlock>("ChatStatusText").Text="正在同步对话，请稍候…";return false;}
+   chatStatusError="";
+   Find<TextBlock>("ChatStatusText").Text="正在刷新对话…";
+   bool ok=await PollCurrentChat(true);
+   if(ok)Find<TextBlock>("ChatStatusText").Text="已刷新，当前显示的是最新对话内容。"+(lastFailedSend!=null?"如上一条消息未出现，可点「重试发送」。":"");
+   return ok;
   }
 
   static bool IsThreadBusy(string state){
@@ -1392,6 +1528,206 @@ namespace ANetDesktop {
    else{if(chatTimer.IsEnabled)chatTimer.Stop();}
   }
 
+  // Chat rendering keeps one element per message id and only swaps elements whose content changed,
+  // so open Expanders, text selections and "已复制" labels survive the 750 ms poll.
+  readonly Dictionary<string,FrameworkElement> chatItemCache=new Dictionary<string,FrameworkElement>();
+  readonly Dictionary<string,string> chatItemSig=new Dictionary<string,string>();
+  string chatCacheConvId="",chatStatusError="";
+  bool forceChatScroll,lastFailedSendUnconfirmed;
+  Dictionary<string,object> lastFailedSend;
+
+  void ResetChatRenderCache(){
+   chatItemCache.Clear();chatItemSig.Clear();chatCacheConvId="";lastRenderedChatKey="";
+   chatStatusError="";lastFailedSend=null;lastFailedSendUnconfirmed=false;
+   Find<StackPanel>("ChatMessages").Children.Clear();
+   Find<Button>("ChatRetry").Visibility=Visibility.Collapsed;
+  }
+
+  void SetChatError(string message){
+   chatStatusError=message??"";
+   Find<TextBlock>("ChatStatusText").Text=chatStatusError;
+  }
+
+  FrameworkElement ChatItem(string key,string sig,Func<FrameworkElement> build){
+   FrameworkElement el;string old;
+   if(chatItemCache.TryGetValue(key,out el)&&chatItemSig.TryGetValue(key,out old)&&old==sig)return el;
+   el=build();
+   chatItemCache[key]=el;chatItemSig[key]=sig;
+   return el;
+  }
+
+  void UpdateChatControls(string st){
+   bool queueMode=IsThreadQueueable(st);
+   Find<Button>("ChatSend").Content=queueMode?"加入队列":"发送";
+   Find<Button>("ChatSend").IsEnabled=!chatSending&&(!IsThreadBusy(st)||queueMode);
+   Find<Button>("ChatRetry").Visibility=lastFailedSend!=null&&!chatSending?Visibility.Visible:Visibility.Collapsed;
+   if(chatSending)return;
+   Find<TextBlock>("ChatStatusText").Text=chatStatusError!=""?chatStatusError:(IsThreadBusy(st)?"智能体正在处理，可继续输入下一条消息排队…":"直接输入消息或指令，按 Enter 发送。");
+  }
+
+  FrameworkElement BuildChatMessageCard(Dictionary<string,object> m,string role,string text,string mState){
+   bool isUser=role=="user",isSys=role=="system";
+   var card=new Border{
+    CornerRadius=new CornerRadius(13),
+    Padding=new Thickness(13,10,13,10),
+    Margin=isUser?new Thickness(34,4,0,8):(isSys?new Thickness(8,4,8,8):new Thickness(0,4,12,8)),
+    Background=Brush(isUser?"#281B1C":(isSys?"#101724":"#111827")),
+    BorderBrush=Brush(isUser?"#5C352C":(isSys?"#223049":"#26344B")),
+    BorderThickness=new Thickness(1)
+   };
+   var inner=new StackPanel();
+   var head=new Grid{Margin=new Thickness(0,0,0,5)};
+   head.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+   head.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+   var roleStack=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+   roleStack.Children.Add(new Ellipse{Width=6,Height=6,Fill=Brush(isUser?"#FF7452":(role=="assistant"?"#38E8C6":"#64748B")),VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,6,0)});
+   roleStack.Children.Add(new TextBlock{
+    Text=isUser?"你":(role=="assistant"?Find<TextBlock>("ChatAgentName").Text:"系统提示"),
+    FontSize=11.2,FontWeight=FontWeights.SemiBold,
+    Foreground=Brush(isUser?"#FDBA9A":(role=="assistant"?"#5EEAD4":"#94A3B8")),
+    VerticalAlignment=VerticalAlignment.Center
+   });
+   head.Children.Add(roleStack);
+   if((role=="assistant"||isUser)&&text!=""){
+    var copyBtn=new Button{Content=isUser?"复制":"复制全文",Padding=new Thickness(8,2,8,2),MinHeight=21,FontSize=11,Background=Brush(isUser?"#33201F":"#192233"),BorderBrush=Brush(isUser?"#5C352C":"#2E3B52")};
+    AutomationProperties.SetName(copyBtn,isUser?"复制我发送的消息":"复制智能体回复全文");
+    string copyVal=text;bool capUser=isUser;
+    copyBtn.Click+=(s,e)=>{try{Clipboard.SetText(copyVal);copyBtn.Content="已复制 ✓";Notice(capUser?"已复制你发送的消息。":"已复制智能体回复内容。");}catch(Exception ex){DesktopLog.Write("clipboard",ex);Notice("剪贴板暂时被其他程序占用，请稍后再试。",true);}};
+    Grid.SetColumn(copyBtn,1);
+    head.Children.Add(copyBtn);
+   }
+   inner.Children.Add(head);
+   inner.Children.Add(BuildRichMessageBody(text,isSys));
+   var mMeta=Data.Child(m,"metadata");
+   if(mMeta!=null&&mMeta.ContainsKey("attachments")){
+    var attWrap=new WrapPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,6,0,0)};
+    string capMsgId=Data.Text(m,"id");
+    foreach(var att in Data.Rows(mMeta,"attachments")){
+     string aName=Data.Text(att,"name");
+     int aIdx=(int)Data.Num(att,"idx");
+     bool isImg=Data.Flag(att,"is_image");
+     var attBtn=new Button{
+      Content=(isImg?"🖼 ":"📎 ")+ClipText(aName==""?"附件":aName,22)+" · 打开",
+      Padding=new Thickness(9,3,9,3),MinHeight=24,FontSize=11,Margin=new Thickness(0,2,6,2),
+      Background=Brush("#131C2E"),BorderBrush=Brush("#2D4263"),Foreground=Brush("#93C5FD")
+     };
+     string capName=aName;int capIdx=aIdx;
+     attBtn.Click+=async(s,e)=>{
+      attBtn.IsEnabled=false;
+      try{
+       var dl=await ExchangeBg(new Dictionary<string,object>{{"action","portal.download_attachment"},{"conversation_id",selectedConvId},{"message_id",capMsgId},{"idx",capIdx},{"name",capName}});
+       string sp=Data.Text(dl,"saved_path");
+       if(Data.Flag(dl,"ok")&&sp!=""&&File.Exists(sp)){
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(sp){UseShellExecute=true});
+        Notice("已下载并打开附件："+System.IO.Path.GetFileName(sp));
+       }else Notice("下载附件未成功："+Data.Text(dl,"message"),true);
+      }catch(Exception ex){DesktopLog.Write("portal.download_attachment",ex);Notice("暂时无法打开附件。",true);}
+      finally{attBtn.IsEnabled=true;}
+     };
+     attWrap.Children.Add(attBtn);
+    }
+    if(attWrap.Children.Count>0)inner.Children.Add(attWrap);
+   }
+   string stateCn=MessageStateChinese(mState,isUser);
+   if(stateCn!=""){
+    inner.Children.Add(new TextBlock{Text=stateCn,FontSize=11,Foreground=Brush(mState=="canceled"||mState=="failed"?"#F59E0B":"#94A3B8"),Margin=new Thickness(0,4,0,0)});
+   }
+   card.Child=inner;
+   return card;
+  }
+
+  FrameworkElement BuildChatEmptyState(){
+   var wrap=new StackPanel();
+   wrap.Children.Add(new TextBlock{Text="直接输入你要让对端智能体办理的事项。长短任务由智能体自行判断，支持 Markdown 代码卡片、LaTeX 公式渲染与左侧自由拖拽调宽。",Foreground=Brush("#8B96AB"),FontSize=12,LineHeight=19,Margin=new Thickness(4,10,4,10)});
+   string[] presets=new[]{"现在有啥未完成的事项？","汇报当前工作目录与环境状态","检查最近改动并汇报进展"};
+   for(int i=0;i<presets.Length;i++){
+    string preset=presets[i];
+    var pb=new Button{Content=preset,Margin=new Thickness(4,4,4,4),Padding=new Thickness(11,6,11,6),MinHeight=30,FontSize=12,HorizontalAlignment=HorizontalAlignment.Left,Background=Brush("#121826"),BorderBrush=Brush("#283246")};
+    pb.Click+=(s,e)=>{var box=Find<TextBox>("ChatInput");box.Text=preset;box.Focus();box.CaretIndex=preset.Length;};
+    wrap.Children.Add(pb);
+   }
+   return wrap;
+  }
+
+  FrameworkElement BuildChatLiveCard(Dictionary<string,object> thread,string st,Dictionary<string,object> prog,List<Dictionary<string,object>> stepList){
+   var live=new Border{CornerRadius=new CornerRadius(12),Padding=new Thickness(12,9,12,10),Margin=new Thickness(0,6,0,6),Background=Brush("#0E1A2B"),BorderBrush=Brush("#2B7CB3"),BorderThickness=new Thickness(1)};
+   var lp=new StackPanel();
+   lp.Children.Add(new ProgressBar{Height=2.2,IsIndeterminate=true,Foreground=Brush("#38E8C6"),Background=Brush("#132338"),BorderThickness=new Thickness(0),Margin=new Thickness(0,0,0,7)});
+   var act=prog!=null?Data.Child(prog,"activity"):null;
+   string label=act!=null?Data.Text(act,"label"):(prog!=null?Data.Text(prog,"label"):"");
+   if(label=="")label=st=="sending"||st=="submitted"?"正在投递并唤醒智能体…":"智能体正在执行…";
+   var lhead=new Grid();
+   lhead.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+   lhead.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+   lhead.Children.Add(new TextBlock{Text="● "+label,FontSize=12.5,FontWeight=FontWeights.SemiBold,Foreground=Brush("#38E8C6"),VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis});
+   if(Data.Flag(thread,"can_cancel")){
+    var cancelBtn=new Button{Content="停止",Padding=new Thickness(9,2,9,2),MinHeight=24,FontSize=11,Background=Brush("#29171B"),BorderBrush=Brush("#991B1B"),Foreground=Brush("#FCA5A5")};
+    cancelBtn.Click+=async(s,e)=>{
+     cancelBtn.IsEnabled=false;
+     try{
+      var r=await ExchangeBg(new Dictionary<string,object>{{"action","portal.cancel"},{"conversation_id",selectedConvId}});
+      if(ResultFailed(r)){string msg=Data.Text(r,"message");SetChatError("停止请求未成功"+(msg==""?"":"："+msg)+"。可稍后再点「停止」。");cancelBtn.IsEnabled=true;}
+      else chatStatusError="";
+     }catch(Exception ex){DesktopLog.Write("portal.cancel",ex);SetChatError("停止请求未送达，请检查网络后再点「停止」，或点「刷新」核对状态。");cancelBtn.IsEnabled=true;}
+     await PollCurrentChat(false);
+    };
+    Grid.SetColumn(cancelBtn,1);
+    lhead.Children.Add(cancelBtn);
+   }
+   lp.Children.Add(lhead);
+   if(prog!=null){
+    if(stepList.Count>0){
+     var stepStack=new StackPanel();
+     for(int si=0;si<stepList.Count;si++){
+      var step=stepList[si];
+      bool isLatest=si==stepList.Count-1;
+      string sLabel=Data.Text(step,"label"),sDet=CleanStepDetail(Data.Text(step,"detail"));
+      stepStack.Children.Add(new TextBlock{
+       Text=(isLatest?"  ▸ ":"  · ")+sLabel+(sDet==""?"":" — "+ClipText(sDet,48)),
+       FontSize=11.5,
+       FontWeight=isLatest?FontWeights.SemiBold:FontWeights.Normal,
+       Foreground=Brush(isLatest?"#6EE7D8":"#CBD5E1"),
+       Margin=new Thickness(0,3,0,0),
+       TextTrimming=TextTrimming.CharacterEllipsis
+      });
+     }
+     var stepSv=new ScrollViewer{MaxHeight=148,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Margin=new Thickness(0,4,0,0),Content=stepStack};
+     stepSv.Loaded+=(s,e)=>stepSv.ScrollToEnd();
+     lp.Children.Add(stepSv);
+    }
+    string preview=Data.Text(prog,"preview");
+    if(preview!=""){
+     var pvEl=BuildRichMessageBody(preview,true);
+     pvEl.Margin=new Thickness(0,6,0,0);
+     lp.Children.Add(pvEl);
+    }
+   }
+   live.Child=lp;
+   return live;
+  }
+
+  FrameworkElement BuildChatTraceCard(Dictionary<string,object> trace){
+   string tModel=Data.Text(trace,"model"),tEff=Data.Text(trace,"reasoning_effort");
+   string modelTag=tModel!=""?(" · "+tModel+(tEff!=""?"/"+EffortChinese(tEff):"")):(tEff!=""?(" · "+EffortChinese(tEff)+"推理"):"");
+   var exp=new Expander{
+    Header=String.Format("查看本轮执行轨迹（耗时 {0:0.0}s{1}{2}）",Data.Num(trace,"elapsed_s"),modelTag,Data.Flag(trace,"session_reused")?" · 原生会话复用":""),
+    Foreground=Brush("#94A3B8"),FontSize=11.5,Margin=new Thickness(2,2,2,8)
+   };
+   var tp=new StackPanel{Margin=new Thickness(8,4,0,4)};
+   foreach(var step in Data.Rows(trace,"steps")){
+    string sLabel=Data.Text(step,"label"),sDet=CleanStepDetail(Data.Text(step,"detail"));
+    tp.Children.Add(new TextBlock{Text="· "+sLabel+(sDet==""?"":" — "+ClipText(sDet,56)),FontSize=11.5,Foreground=Brush("#CBD5E1"),Margin=new Thickness(0,2,0,0)});
+   }
+   exp.Content=tp;
+   return exp;
+  }
+
+  static bool ResultFailed(Dictionary<string,object> r){
+   if(r==null)return true;
+   string state=Data.Text(r,"state");
+   return state=="error"||state=="failed"||(r.ContainsKey("ok")&&!Data.Flag(r,"ok"));
+  }
+
   void RenderChatThread(Dictionary<string,object> thread){
    currentThread=thread;
    string st=Data.Text(thread,"state");
@@ -1402,14 +1738,25 @@ namespace ANetDesktop {
    if(stats!=null&&stats.ContainsKey("cache_hit_pct")&&Data.Num(stats,"cache_hit_pct")>0)meta+=String.Format(" · 缓存命中 {0}%",Math.Round(Data.Num(stats,"cache_hit_pct"),1));
    Find<TextBlock>("ChatAgentMeta").Text=meta;
 
-   string sig=Data.Json.Serialize(thread);
-   if(sig==lastRenderedChatKey)return;
+   string agentName=Find<TextBlock>("ChatAgentName").Text;
+   string sig=Data.Json.Serialize(thread)+"\u0001"+agentName;
+   if(sig==lastRenderedChatKey){UpdateChatControls(st);return;}
    lastRenderedChatKey=sig;
 
    var msgsPanel=Find<StackPanel>("ChatMessages");
-   msgsPanel.Children.Clear();
-   int msgCount=0;
+   var sv=Find<ScrollViewer>("ChatScroll");
+   string convId=Data.Text(thread,"id");
+   bool convChanged=convId!=chatCacheConvId;
+   if(convChanged){chatItemCache.Clear();chatItemSig.Clear();chatCacheConvId=convId;msgsPanel.Children.Clear();}
+   // Only follow new output when the reader is already at (or within ~40px of) the bottom.
+   bool stick=convChanged||forceChatScroll||sv.ScrollableHeight-sv.VerticalOffset<=40.0;
+   forceChatScroll=false;
+
+   var desired=new List<FrameworkElement>();
+   var keys=new HashSet<string>();
+   int msgCount=0,index=0;
    foreach(var m in Data.Rows(thread,"messages")){
+    index++;
     string role=Data.Text(m,"role"),text=Data.Text(m,"text"),mState=Data.Text(m,"state");
     if((role=="assistant"||role=="system")&&text.TrimStart().StartsWith("TASKD "))continue;
     if(role=="system"&&mState=="canceling"&&(st=="canceled"||st=="cancelled"||st=="completed")){
@@ -1417,141 +1764,33 @@ namespace ANetDesktop {
      mState="canceled";
     }
     msgCount++;
-    bool isUser=role=="user",isSys=role=="system";
-    var card=new Border{
-     CornerRadius=new CornerRadius(13),
-     Padding=new Thickness(13,10,13,10),
-     Margin=isUser?new Thickness(34,4,0,8):(isSys?new Thickness(8,4,8,8):new Thickness(0,4,12,8)),
-     Background=Brush(isUser?"#281B1C":(isSys?"#101724":"#111827")),
-     BorderBrush=Brush(isUser?"#5C352C":(isSys?"#223049":"#26344B")),
-     BorderThickness=new Thickness(1)
-    };
-    var inner=new StackPanel();
-    var head=new Grid{Margin=new Thickness(0,0,0,5)};
-    head.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-    head.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-    var roleStack=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-    roleStack.Children.Add(new Ellipse{Width=6,Height=6,Fill=Brush(isUser?"#FF7452":(role=="assistant"?"#38E8C6":"#64748B")),VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,6,0)});
-    roleStack.Children.Add(new TextBlock{
-     Text=isUser?"你":(role=="assistant"?Find<TextBlock>("ChatAgentName").Text:"系统提示"),
-     FontSize=11.2,FontWeight=FontWeights.SemiBold,
-     Foreground=Brush(isUser?"#FDBA9A":(role=="assistant"?"#5EEAD4":"#94A3B8")),
-     VerticalAlignment=VerticalAlignment.Center
-    });
-    head.Children.Add(roleStack);
-    if(role=="assistant"){
-     var copyBtn=new Button{Content="复制全文",Padding=new Thickness(8,2,8,2),MinHeight=21,FontSize=10.5,Background=Brush("#192233"),BorderBrush=Brush("#2E3B52")};
-     string copyVal=text;
-     copyBtn.Click+=(s,e)=>{try{Clipboard.SetText(copyVal);Notice("已复制智能体回复内容。");}catch{}};
-     Grid.SetColumn(copyBtn,1);
-     head.Children.Add(copyBtn);
-    }
-    inner.Children.Add(head);
-    inner.Children.Add(BuildRichMessageBody(text,isSys));
-    var mMeta=Data.Child(m,"metadata");
-    if(mMeta!=null&&mMeta.ContainsKey("attachments")){
-     var attWrap=new WrapPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,6,0,0)};
-     string capMsgId=Data.Text(m,"id");
-     foreach(var att in Data.Rows(mMeta,"attachments")){
-      string aName=Data.Text(att,"name");
-      int aIdx=(int)Data.Num(att,"idx");
-      bool isImg=Data.Flag(att,"is_image");
-      var attBtn=new Button{
-       Content=(isImg?"🖼 ":"📎 ")+ClipText(aName==""?"附件":aName,22)+" · 打开",
-       Padding=new Thickness(9,3,9,3),MinHeight=24,FontSize=11,Margin=new Thickness(0,2,6,2),
-       Background=Brush("#131C2E"),BorderBrush=Brush("#2D4263"),Foreground=Brush("#93C5FD")
-      };
-      string capName=aName;int capIdx=aIdx;
-      attBtn.Click+=async(s,e)=>{
-       attBtn.IsEnabled=false;
-       try{
-        var dl=await ExchangeBg(new Dictionary<string,object>{{"action","portal.download_attachment"},{"conversation_id",selectedConvId},{"message_id",capMsgId},{"idx",capIdx},{"name",capName}});
-        string sp=Data.Text(dl,"saved_path");
-        if(Data.Flag(dl,"ok")&&sp!=""&&File.Exists(sp)){
-         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(sp){UseShellExecute=true});
-         Notice("已下载并打开附件："+System.IO.Path.GetFileName(sp));
-        }else Notice("下载附件未成功："+Data.Text(dl,"message"),true);
-       }catch{Notice("暂时无法打开附件。",true);}
-       finally{attBtn.IsEnabled=true;}
-      };
-      attWrap.Children.Add(attBtn);
-     }
-     if(attWrap.Children.Count>0)inner.Children.Add(attWrap);
-    }
-    string stateCn=MessageStateChinese(mState,isUser);
-    if(stateCn!=""){
-     inner.Children.Add(new TextBlock{Text=stateCn,FontSize=10.5,Foreground=Brush(mState=="canceled"||mState=="failed"?"#F59E0B":"#7F8A9E"),Margin=new Thickness(0,4,0,0)});
-    }
-    card.Child=inner;
-    msgsPanel.Children.Add(card);
+    string mid=Data.Text(m,"id");
+    string key="m:"+(mid!=""?mid:"#"+index);
+    if(keys.Contains(key))key+="#"+index;
+    keys.Add(key);
+    var capM=m;string capRole=role,capText=text,capState=mState;
+    string itemSig=role+"\u0001"+text+"\u0001"+mState+"\u0001"+Data.Json.Serialize(Data.Child(m,"metadata"))+"\u0001"+agentName;
+    desired.Add(ChatItem(key,itemSig,()=>BuildChatMessageCard(capM,capRole,capText,capState)));
    }
 
    if(msgCount==0){
-    msgsPanel.Children.Add(new TextBlock{Text="直接输入你要让对端智能体办理的事项。长短任务由智能体自行判断，支持 Markdown 代码卡片、LaTeX 公式渲染与左侧自由拖拽调宽。",Foreground=Brush("#8B96AB"),FontSize=12,LineHeight=19,Margin=new Thickness(4,10,4,10)});
-    string[] presets=new[]{"现在有啥未完成的事项？","汇报当前工作目录与环境状态","检查最近改动并汇报进展"};
-    for(int i=0;i<presets.Length;i++){
-     string preset=presets[i];
-     var pb=new Button{Content=preset,Margin=new Thickness(4,4,4,4),Padding=new Thickness(11,6,11,6),MinHeight=30,FontSize=12,HorizontalAlignment=HorizontalAlignment.Left,Background=Brush("#121826"),BorderBrush=Brush("#283246")};
-     pb.Click+=(s,e)=>{var box=Find<TextBox>("ChatInput");box.Text=preset;box.Focus();box.CaretIndex=preset.Length;};
-     msgsPanel.Children.Add(pb);
-    }
+    keys.Add("empty");
+    desired.Add(ChatItem("empty","empty",BuildChatEmptyState));
    }
 
    // Live scrolling progress card
    var prog=Data.Child(thread,"progress");
    if(IsThreadBusy(st)){
-    var live=new Border{CornerRadius=new CornerRadius(12),Padding=new Thickness(12,9,12,10),Margin=new Thickness(0,6,0,6),Background=Brush("#0E1A2B"),BorderBrush=Brush("#2B7CB3"),BorderThickness=new Thickness(1)};
-    var lp=new StackPanel();
-    lp.Children.Add(new ProgressBar{Height=2.2,IsIndeterminate=true,Foreground=Brush("#38E8C6"),Background=Brush("#132338"),BorderThickness=new Thickness(0),Margin=new Thickness(0,0,0,7)});
-    var act=prog!=null?Data.Child(prog,"activity"):null;
-    string label=act!=null?Data.Text(act,"label"):(prog!=null?Data.Text(prog,"label"):"");
-    if(label=="")label=st=="sending"||st=="submitted"?"正在投递并唤醒智能体…":"智能体正在执行…";
-    var lhead=new Grid();
-    lhead.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-    lhead.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-    lhead.Children.Add(new TextBlock{Text="● "+label,FontSize=12.5,FontWeight=FontWeights.SemiBold,Foreground=Brush("#38E8C6"),VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis});
-    if(Data.Flag(thread,"can_cancel")){
-     var cancelBtn=new Button{Content="停止",Padding=new Thickness(9,2,9,2),MinHeight=24,FontSize=11,Background=Brush("#29171B"),BorderBrush=Brush("#991B1B"),Foreground=Brush("#FCA5A5")};
-     cancelBtn.Click+=async(s,e)=>{cancelBtn.IsEnabled=false;await ExchangeBg(new Dictionary<string,object>{{"action","portal.cancel"},{"conversation_id",selectedConvId}});await PollCurrentChat();};
-     Grid.SetColumn(cancelBtn,1);
-     lhead.Children.Add(cancelBtn);
+    var stepList=new List<Dictionary<string,object>>();
+    if(prog!=null)foreach(var step in Data.Rows(prog,"steps"))stepList.Add(step);
+    string liveSig=st+"\u0001"+Data.Flag(thread,"can_cancel")+"\u0001"+Data.Json.Serialize(prog);
+    var capThread=thread;var capProg=prog;string capSt=st;
+    keys.Add("live");
+    desired.Add(ChatItem("live",liveSig,()=>BuildChatLiveCard(capThread,capSt,capProg,stepList)));
+    if(stepList.Count>lastDesktopStepCount&&currentGraph!=null&&page=="Network"){
+     lastDesktopStepCount=stepList.Count;
+     DrawGraphCanvas();
     }
-    lp.Children.Add(lhead);
-    if(prog!=null){
-     var stepList=new List<Dictionary<string,object>>();
-     foreach(var step in Data.Rows(prog,"steps"))stepList.Add(step);
-     if(stepList.Count>0){
-      var stepStack=new StackPanel();
-      for(int si=0;si<stepList.Count;si++){
-       var step=stepList[si];
-       bool isLatest=si==stepList.Count-1;
-       string sLabel=Data.Text(step,"label"),sDet=CleanStepDetail(Data.Text(step,"detail"));
-       stepStack.Children.Add(new TextBlock{
-        Text=(isLatest?"  ▸ ":"  · ")+sLabel+(sDet==""?"":" — "+ClipText(sDet,48)),
-        FontSize=11.5,
-        FontWeight=isLatest?FontWeights.SemiBold:FontWeights.Normal,
-        Foreground=Brush(isLatest?"#6EE7D8":"#CBD5E1"),
-        Margin=new Thickness(0,3,0,0),
-        TextTrimming=TextTrimming.CharacterEllipsis
-       });
-      }
-      var stepSv=new ScrollViewer{MaxHeight=148,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,Margin=new Thickness(0,4,0,0),Content=stepStack};
-      stepSv.Loaded+=(s,e)=>stepSv.ScrollToEnd();
-      lp.Children.Add(stepSv);
-      if(stepList.Count>lastDesktopStepCount&&currentGraph!=null&&page=="Network"){
-       lastDesktopStepCount=stepList.Count;
-       DrawGraphCanvas();
-      }
-     }
-     string preview=Data.Text(prog,"preview");
-     if(preview!=""){
-      var pvEl=BuildRichMessageBody(preview,true);
-      pvEl.Margin=new Thickness(0,6,0,0);
-      lp.Children.Add(pvEl);
-     }
-    }
-    live.Child=lp;
-    msgsPanel.Children.Add(live);
    }else if(lastDesktopStepCount>0){
     lastDesktopStepCount=0;
     if(currentGraph!=null&&page=="Network")DrawGraphCanvas();
@@ -1560,20 +1799,22 @@ namespace ANetDesktop {
    // Completed trace card
    var trace=Data.Child(thread,"last_trace");
    if(!IsThreadBusy(st)&&trace!=null&&Data.Num(trace,"elapsed_s")>0){
-    string tModel=Data.Text(trace,"model"),tEff=Data.Text(trace,"reasoning_effort");
-    string modelTag=tModel!=""?(" · "+tModel+(tEff!=""?"/"+EffortChinese(tEff):"")):(tEff!=""?(" · "+EffortChinese(tEff)+"推理"):"");
-    var exp=new Expander{
-     Header=String.Format("查看本轮执行轨迹（耗时 {0:0.0}s{1}{2}）",Data.Num(trace,"elapsed_s"),modelTag,Data.Flag(trace,"session_reused")?" · 原生会话复用":""),
-     Foreground=Brush("#8B96AB"),FontSize=11.5,Margin=new Thickness(2,2,2,8)
-    };
-    var tp=new StackPanel{Margin=new Thickness(8,4,0,4)};
-    foreach(var step in Data.Rows(trace,"steps")){
-     string sLabel=Data.Text(step,"label"),sDet=CleanStepDetail(Data.Text(step,"detail"));
-     tp.Children.Add(new TextBlock{Text="· "+sLabel+(sDet==""?"":" — "+ClipText(sDet,56)),FontSize=11.5,Foreground=Brush("#CBD5E1"),Margin=new Thickness(0,2,0,0)});
-    }
-    exp.Content=tp;
-    msgsPanel.Children.Add(exp);
+    var capTrace=trace;
+    keys.Add("trace");
+    desired.Add(ChatItem("trace",Data.Json.Serialize(trace),()=>BuildChatTraceCard(capTrace)));
    }
+
+   // Reconcile: keep unchanged elements in place, insert/replace only what changed.
+   for(int i=0;i<desired.Count;i++){
+    var el=desired[i];
+    if(i<msgsPanel.Children.Count&&Object.ReferenceEquals(msgsPanel.Children[i],el))continue;
+    int at=msgsPanel.Children.IndexOf(el);
+    if(at>=0)msgsPanel.Children.RemoveAt(at);
+    else{var owner=el.Parent as Panel;if(owner!=null)owner.Children.Remove(el);}
+    msgsPanel.Children.Insert(i,el);
+   }
+   while(msgsPanel.Children.Count>desired.Count)msgsPanel.Children.RemoveAt(msgsPanel.Children.Count-1);
+   foreach(string stale in new List<string>(chatItemCache.Keys))if(!keys.Contains(stale)){chatItemCache.Remove(stale);chatItemSig.Remove(stale);}
 
    // Queued messages bar
    var qPanel=Find<StackPanel>("ChatQueuePanel");
@@ -1587,18 +1828,25 @@ namespace ANetDesktop {
     row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
     row.Children.Add(new TextBlock{Text="排队中: "+ClipText(qText,28),FontSize=11.5,Foreground=Brush("#FCD34D"),VerticalAlignment=VerticalAlignment.Center});
     var rm=new Button{Content="移除",Padding=new Thickness(7,2,7,2),MinHeight=22,FontSize=11};
-    rm.Click+=async(s,e)=>{rm.IsEnabled=false;await ExchangeBg(new Dictionary<string,object>{{"action","portal.cancel_queued"},{"conversation_id",selectedConvId},{"message_id",qid}});await PollCurrentChat();};
+    AutomationProperties.SetName(rm,"移除排队消息 "+ClipText(qText,20));
+    string capQText=qText;
+    rm.Click+=async(s,e)=>{
+     if(!Confirm("确定要从队列中移除这条消息吗？\n\n「"+ClipText(capQText,60)+"」\n\n移除后智能体不会再处理它。","移除排队消息"))return;
+     rm.IsEnabled=false;
+     try{
+      var r=await ExchangeBg(new Dictionary<string,object>{{"action","portal.cancel_queued"},{"conversation_id",selectedConvId},{"message_id",qid}});
+      if(ResultFailed(r)){string msg=Data.Text(r,"message");SetChatError("移除排队消息未成功"+(msg==""?"":"："+msg)+"。");rm.IsEnabled=true;}
+     }catch(Exception ex){DesktopLog.Write("portal.cancel_queued",ex);SetChatError("移除排队消息的请求未送达，请稍后重试。");rm.IsEnabled=true;}
+     await PollCurrentChat(false);
+    };
     Grid.SetColumn(rm,1);
     row.Children.Add(rm);
     qPanel.Children.Add(row);
    }
    qPanel.Visibility=qCount>0?Visibility.Visible:Visibility.Collapsed;
 
-   bool queueMode=IsThreadQueueable(st);
-   Find<Button>("ChatSend").Content=queueMode?"加入队列":"发送";
-   Find<Button>("ChatSend").IsEnabled=!chatSending&&(!IsThreadBusy(st)||queueMode);
-   Find<TextBlock>("ChatStatusText").Text=IsThreadBusy(st)?"智能体正在处理，可继续输入下一条消息排队…":"直接输入消息或指令，按 Enter 发送。";
-   Find<ScrollViewer>("ChatScroll").ScrollToEnd();
+   UpdateChatControls(st);
+   if(stick)sv.ScrollToEnd();
   }
 
   void RenderStagedChatFiles(){
@@ -1676,36 +1924,62 @@ namespace ANetDesktop {
    if(text==""&&stagedChatFiles.Count==0)return false;
    string st=Data.Text(currentThread,"state");
    bool queueMode=IsThreadQueueable(st);
+   var sendReq=new Dictionary<string,object>{{"action","portal.send"},{"conversation_id",selectedConvId},{"text",text},{"idempotency_key",Guid.NewGuid().ToString("N")},{"queue",queueMode}};
+   if(stagedChatFiles.Count>0)sendReq["file_paths"]=new List<string>(stagedChatFiles);
+   if(selectedAgentId!=""&&Find<Border>("ChatModelBar").Visibility==Visibility.Visible){
+    if(agentProfilePref.ContainsKey(selectedAgentId)&&agentProfilePref[selectedAgentId]!="")sendReq["profile"]=agentProfilePref[selectedAgentId];
+    if(agentModelPref.ContainsKey(selectedAgentId)&&agentModelPref[selectedAgentId]!="")sendReq["model"]=agentModelPref[selectedAgentId];
+    if(agentEffortPref.ContainsKey(selectedAgentId)&&agentEffortPref[selectedAgentId]!="")sendReq["reasoning_effort"]=agentEffortPref[selectedAgentId];
+   }
+   return await SubmitChatRequest(sendReq);
+  }
+
+  Task<bool> RetryLastSend(){
+   if(lastFailedSend==null||chatSending)return Task.FromResult(false);
+   if(Data.Text(lastFailedSend,"conversation_id")!=selectedConvId){lastFailedSend=null;Find<Button>("ChatRetry").Visibility=Visibility.Collapsed;return Task.FromResult(false);}
+   var req=new Dictionary<string,object>(lastFailedSend);
+   // An unconfirmed send keeps its idempotency key so the portal can de-duplicate it; a rejected one gets a fresh key.
+   if(!lastFailedSendUnconfirmed)req["idempotency_key"]=Guid.NewGuid().ToString("N");
+   req["queue"]=IsThreadQueueable(Data.Text(currentThread,"state"));
+   return SubmitChatRequest(req);
+  }
+
+  async Task<bool> SubmitChatRequest(Dictionary<string,object> sendReq){
+   var box=Find<TextBox>("ChatInput");
+   bool queueMode=Data.Flag(sendReq,"queue");
    chatSending=true;
    Find<Button>("ChatSend").IsEnabled=false;
+   Find<Button>("ChatRetry").Visibility=Visibility.Collapsed;
+   chatStatusError="";
    Find<TextBlock>("ChatStatusText").Text=queueMode?"正在加入队列…":"正在建立通道并发送指令…";
    try{
-    var sendReq=new Dictionary<string,object>{{"action","portal.send"},{"conversation_id",selectedConvId},{"text",text},{"idempotency_key",Guid.NewGuid().ToString("N")},{"queue",queueMode}};
-    if(stagedChatFiles.Count>0)sendReq["file_paths"]=new List<string>(stagedChatFiles);
-    if(selectedAgentId!=""&&Find<Border>("ChatModelBar").Visibility==Visibility.Visible){
-     if(agentProfilePref.ContainsKey(selectedAgentId)&&agentProfilePref[selectedAgentId]!="")sendReq["profile"]=agentProfilePref[selectedAgentId];
-     if(agentModelPref.ContainsKey(selectedAgentId)&&agentModelPref[selectedAgentId]!="")sendReq["model"]=agentModelPref[selectedAgentId];
-     if(agentEffortPref.ContainsKey(selectedAgentId)&&agentEffortPref[selectedAgentId]!="")sendReq["reasoning_effort"]=agentEffortPref[selectedAgentId];
-    }
     var res=await ExchangeBg(sendReq);
     if(Data.Flag(res,"ok")){
-     box.Text="";
-     stagedChatFiles.Clear();
-     RenderStagedChatFiles();
+     lastFailedSend=null;lastFailedSendUnconfirmed=false;
+     if(box.Text.Trim()==Data.Text(sendReq,"text")){
+      box.Text="";
+      stagedChatFiles.Clear();
+      RenderStagedChatFiles();
+     }
+     forceChatScroll=true;
      var thread=Data.Child(res,"thread");
      if(thread!=null){RenderChatThread(thread);SyncChatTimer(thread);}
      if(currentGraph!=null&&page=="Network")DrawGraphCanvas();
      return true;
     }
-    Find<TextBlock>("ChatStatusText").Text=Data.Text(res,"message");
+    lastFailedSend=sendReq;lastFailedSendUnconfirmed=false;
+    string msg=Data.Text(res,"message");
+    SetChatError((msg==""?"消息未发送成功。":msg)+" 可点「重试发送」再次发送。");
     return false;
-   }catch{
-    Find<TextBlock>("ChatStatusText").Text="发送结果尚未确认，请点击刷新核对，勿重复发送。";
+   }catch(Exception ex){
+    DesktopLog.Write("portal.send",ex);
+    lastFailedSend=sendReq;lastFailedSendUnconfirmed=true;
+    SetChatError("发送结果尚未确认：请先点右上角「刷新」核对是否已送达；如未送达，可点「重试发送」（会沿用同一请求标识，以避免重复投递）。");
     return false;
    }finally{
     chatSending=false;
     if(currentThread!=null)RenderChatThread(currentThread);
-    else Find<Button>("ChatSend").IsEnabled=true;
+    else{Find<Button>("ChatSend").IsEnabled=true;Find<Button>("ChatRetry").Visibility=lastFailedSend!=null?Visibility.Visible:Visibility.Collapsed;}
    }
   }
  }
