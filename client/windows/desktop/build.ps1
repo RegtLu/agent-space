@@ -6,7 +6,7 @@ $OutputRoot=[System.IO.Path]::GetFullPath($OutputRoot)
 [System.IO.Directory]::CreateDirectory($OutputRoot)|Out-Null
 $anetUiCompiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $anetWpfRoot=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\WPF'
-$anetUiRefs=@('/r:System.Core.dll','/r:System.Web.Extensions.dll','/r:System.Xaml.dll','/r:System.Windows.Forms.dll',"/r:$anetWpfRoot\WindowsBase.dll","/r:$anetWpfRoot\PresentationCore.dll","/r:$anetWpfRoot\PresentationFramework.dll")
+$anetUiRefs=@('/r:System.Core.dll','/r:System.Web.Extensions.dll','/r:System.Xaml.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll',"/r:$anetWpfRoot\WindowsBase.dll","/r:$anetWpfRoot\PresentationCore.dll","/r:$anetWpfRoot\PresentationFramework.dll")
 $anetUiRefs+=@("/resource:$anetUiRoot\ui\MainWindow.xaml,ANetDesktop.MainWindow.xaml")
 $anetUiSources=@("$anetUiRoot\ui\Client.cs","$anetUiRoot\ui\ConfigWindow.cs","$anetUiRoot\ui\NetworkMap.cs","$anetUiRoot\ui\RichChatView.cs","$anetUiRoot\ui\Bootstrap.cs","$anetUiRoot\ui\Updates.cs")
 & $anetUiCompiler /nologo /codepage:65001 /target:winexe /main:ANetDesktop.Program /optimize+ /utf8output $anetUiRefs "/out:$OutputRoot\ANetDesktop.exe" $anetUiSources

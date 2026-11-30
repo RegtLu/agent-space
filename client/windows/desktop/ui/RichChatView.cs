@@ -353,14 +353,38 @@ namespace ANetDesktop {
    }
   }
 
-  TextBlock BuildRichTextBlock(string text,Color fg,double fontSize,double lineHeight){
-   var tb=new TextBlock{FontSize=fontSize,LineHeight=lineHeight,TextWrapping=TextWrapping.Wrap,Foreground=Solid(fg)};
+  FrameworkElement BuildRichTextBlock(string text,Color fg,double fontSize,double lineHeight){
+   return BuildRichTextBlock(text,fg,fontSize,lineHeight,FontWeights.Normal);
+  }
+  // Read-only, borderless RichTextBox so chat prose can be selected and copied while keeping the TextBlock look.
+  FrameworkElement BuildRichTextBlock(string text,Color fg,double fontSize,double lineHeight,FontWeight weight){
+   var para=new Paragraph{Margin=new Thickness(0),LineHeight=lineHeight};
    string[] lines=(text??"").Split('\n');
    for(int i=0;i<lines.Length;i++){
-    if(i>0)tb.Inlines.Add(new LineBreak());
-    AppendRichInlines(tb.Inlines,lines[i],fg,fontSize);
+    if(i>0)para.Inlines.Add(new LineBreak());
+    AppendRichInlines(para.Inlines,lines[i],fg,fontSize);
    }
-   return tb;
+   var doc=new FlowDocument(para){PagePadding=new Thickness(0),FontSize=fontSize,FontWeight=weight,Foreground=Solid(fg),FontFamily=window.FontFamily,TextAlignment=TextAlignment.Left};
+   var box=new RichTextBox{
+    Document=doc,IsReadOnly=true,IsDocumentEnabled=true,IsTabStop=false,
+    Background=Brushes.Transparent,BorderThickness=new Thickness(0),Padding=new Thickness(0),Margin=new Thickness(0),
+    Foreground=Solid(fg),FontSize=fontSize,FontWeight=weight,
+    VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,
+    SelectionBrush=Solid(ParseHex("#8D442C")),CaretBrush=Brushes.Transparent,FocusVisualStyle=null,Cursor=Cursors.IBeam
+   };
+   BubbleMouseWheel(box);
+   return box;
+  }
+  // Text controls swallow mouse-wheel events; forward them so the chat list keeps scrolling over message text.
+  static void BubbleMouseWheel(UIElement element){
+   element.PreviewMouseWheel+=(s,e)=>{
+    if(e.Handled)return;
+    var self=s as FrameworkElement;
+    var parent=self==null?null:(self.Parent as UIElement??VisualTreeHelper.GetParent(self) as UIElement);
+    if(parent==null)return;
+    e.Handled=true;
+    parent.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice,e.Timestamp,e.Delta){RoutedEvent=UIElement.MouseWheelEvent,Source=s});
+   };
   }
 
   FrameworkElement BuildCodeCard(string lang,string code){
@@ -373,7 +397,7 @@ namespace ANetDesktop {
    bar.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
    bar.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
    bar.Children.Add(new TextBlock{
-    Text=String.IsNullOrEmpty(lang)?"code":lang.ToLowerInvariant(),
+    Text=String.IsNullOrEmpty(lang)?"代码":lang.ToLowerInvariant(),
     FontFamily=MonoFont,FontSize=11,Foreground=Solid(ParseHex("#7DD3FC")),
     VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,5,6,5)
    });
@@ -395,6 +419,7 @@ namespace ANetDesktop {
     FontFamily=MonoFont,FontSize=12.2,Foreground=Solid(ParseHex("#E2E8F0")),
     Background=Brushes.Transparent,BorderThickness=new Thickness(0),Padding=new Thickness(10,8,10,8),MinHeight=26
    };
+   BubbleMouseWheel(codeBox);
    sp.Children.Add(codeBox);
    card.Child=sp;
    return card;
@@ -468,8 +493,7 @@ namespace ANetDesktop {
      if(hm.Success){
       int lvl=hm.Groups[1].Value.Length;
       double hfs=lvl==1?16.2:(lvl==2?14.8:(lvl==3?13.8:13.2));
-      var htb=BuildRichTextBlock(hm.Groups[2].Value.Trim(),ParseHex("#F8FAFC"),hfs,hfs+6);
-      htb.FontWeight=FontWeights.SemiBold;
+      var htb=BuildRichTextBlock(hm.Groups[2].Value.Trim(),ParseHex("#F8FAFC"),hfs,hfs+6,FontWeights.SemiBold);
       htb.Margin=new Thickness(0,root.Children.Count==0?0:8,0,4);
       root.Children.Add(htb);
       if(lvl==1)root.Children.Add(new Border{Height=1,Background=Solid(ParseHex("#222E42")),Margin=new Thickness(0,0,0,5)});
@@ -490,9 +514,8 @@ namespace ANetDesktop {
        var hCell=new Border{
         Background=Solid(ParseHex("#152033")),BorderBrush=Solid(ParseHex("#26344B")),BorderThickness=new Thickness(0,0,c<headers.Length-1?1:0,1),
         Padding=new Thickness(8,5,8,5),
-        Child=BuildRichTextBlock(headers[c],ParseHex("#F1F5F9"),12.0,17)
+        Child=BuildRichTextBlock(headers[c],ParseHex("#F1F5F9"),12.0,17,FontWeights.SemiBold)
        };
-       ((TextBlock)hCell.Child).FontWeight=FontWeights.SemiBold;
        Grid.SetRow(hCell,0);Grid.SetColumn(hCell,c);tGrid.Children.Add(hCell);
       }
       for(int r=0;r<rows.Count;r++){
