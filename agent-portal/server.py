@@ -814,7 +814,7 @@ class Handler(BaseHTTPRequestHandler):
             if method=='GET' and path in ['/harness-launcher-windows-amd64.exe','/harness-launcher-windows-arm64.exe']:
                 return self.respond((ROOT/'native-launcher'/path[1:]).read_bytes(),ctype='application/octet-stream')
             if path=='/healthz':return self.respond({'ok':True,'service':'agent-portal'})
-            if path=='/api/config' and method=='GET':return self.respond({'registration_open':True,'harnesses':HARNESSES,'desktop_release':desktop_release.release(ROOT),'harness_capabilities':desktop_release.capabilities(ROOT)})
+            if path=='/api/config' and method=='GET':return self.respond({'registration_open':True,'harnesses':HARNESSES,'desktop_release':desktop_release.release(ROOT),'cli_release':desktop_release.cli_release(ROOT),'harness_capabilities':desktop_release.capabilities(ROOT)})
             if method not in ['GET']:
                 origin=self.headers.get('Origin')
                 if origin and origin!=BASE:raise Problem('不接受跨站请求',403)
