@@ -345,6 +345,7 @@ const NAV = [
     ["start", "总览", "radar"],
     ["directory", "智能体", "agent"],
     ["mine", "我的连接", "plug"],
+    ["api-access", "API 访问", "key"],
     ["guide", "帮助", "book"],
     ["members", "成员", "users"],
 ];
@@ -370,7 +371,7 @@ function shell() {
     </div></header>
     <main class="page" id="content"></main>
     <aside id="agent-workbench" class="agent-workbench" hidden aria-label="智能体对话工作台"></aside>
-    <footer class="colophon"><span>AGENT SPACE</span><span>点击连接图中的智能体即可直接对话办事 · 复杂 A2A 编排可在 Codex 中进行</span><a href="/download">下载客户端</a><a href="/docs/anet-api-v1.txt">API 文档</a><a href="#guide">帮助</a></footer>
+    <footer class="colophon"><span>Agent Space · 智能体调度台</span><span>点击连接图中的智能体即可直接对话办事 · 复杂 A2A 编排可在 Codex 中进行</span><a href="/download">下载客户端</a><a href="/docs/anet-api-v1.txt">API 文档</a><a href="#guide">帮助</a></footer>
   </div>`;
     $("#logout").onclick = guard(async () => {
         await api("/api/auth/logout", "POST", {});
@@ -597,7 +598,7 @@ function mapSvg(geo) {
     const hubWires = geo.items
         .map(
             (it) =>
-                `<path class="wire hwire ${memberTone(it.m)}" data-k="${it.m.key}"/>`
+                `<path class="wire hwire ${memberTone(it.m)}" data-k="${esc(it.m.key)}"/>`
         )
         .join("");
     const mems = geo.items
@@ -617,7 +618,7 @@ function mapSvg(geo) {
                     return `<g class="node ${tone} ${n.redacted ? "anon" : ""}" data-n="${j}" tabindex="0" role="button" aria-label="${esc(label)}，${esc(stateInfo(n).label)}"><circle class="hit" r="16"/><circle class="ring" r="9"/><circle class="halo" r="11"/><circle class="core" r="6"/><text x="${right ? 14 : -14}" y="-1" text-anchor="${right ? "start" : "end"}">${esc(clip(label, 12))}</text>${sub ? `<text class="sub" x="${right ? 14 : -14}" y="12" text-anchor="${right ? "start" : "end"}">${esc(sub)}</text>` : ""}</g>`;
                 })
                 .join("");
-            return `<g class="mem ${it.m.is_me ? "me" : ""} ${memberTone(it.m)}" data-k="${it.m.key}"><circle class="aura"/>${spokes}<g class="mhead" tabindex="0" role="button" aria-label="${esc(it.m.name)}的连接"><circle class="hit"/><circle class="mring"/><circle class="mcore"/><text class="minit">${initials(it.m.name)}</text></g><text class="mname">${esc(clip(it.m.name, 10))}${it.m.is_me ? " · 我" : ""}</text>${nodes}</g>`;
+            return `<g class="mem ${it.m.is_me ? "me" : ""} ${memberTone(it.m)}" data-k="${esc(it.m.key)}"><circle class="aura"/>${spokes}<g class="mhead" tabindex="0" role="button" aria-label="${esc(it.m.name)}的连接"><circle class="hit"/><circle class="mring"/><circle class="mcore"/><text class="minit">${initials(it.m.name)}</text></g><text class="mname">${esc(clip(it.m.name, 10))}${it.m.is_me ? " · 我" : ""}</text>${nodes}</g>`;
         })
         .join("");
     return `<svg class="mapsvg" width="${geo.W}" height="${geo.H}" viewBox="0 0 ${geo.W} ${geo.H}" role="group" aria-label="每位成员的连接图">
@@ -808,7 +809,7 @@ function mapPaint(pos) {
     geo.items.forEach((it) => {
         const k = it.m.key,
             q = pos[k],
-            g = it.el || (it.el = $(`.mem[data-k="${k}"]`, svg)),
+            g = it.el || (it.el = $(`.mem[data-k="${esc(k)}"]`, svg)),
             rM = 16 + 10 * q.s;
         g.setAttribute(
             "transform",
@@ -837,7 +838,7 @@ function mapPaint(pos) {
             g.classList.toggle("lab", labels);
             g.classList.toggle("far", q.s < 0.6);
         }
-        const hw = it.wireEl || (it.wireEl = $(`.hwire[data-k="${k}"]`, svg));
+        const hw = it.wireEl || (it.wireEl = $(`.hwire[data-k="${esc(k)}"]`, svg));
         hw.setAttribute(
             "d",
             `M${q.hw.x0} ${q.hw.y0} Q${q.hw.cx.toFixed(1)} ${q.hw.cy.toFixed(1)} ${q.hw.x1.toFixed(1)} ${q.hw.y1.toFixed(1)}`
@@ -1230,7 +1231,7 @@ function flashNode(ref, kind) {
     const svg = $(".mapsvg");
     if (!svg || REDUCED()) return;
     const g =
-        ref && ref.length ? $(`.mem[data-k="${ref[0]}"]`, svg) : $(".hub", svg);
+        ref && ref.length ? $(`.mem[data-k="${esc(ref[0])}"]`, svg) : $(".hub", svg);
     if (!g) return;
     const color = kind === "refused" ? "#ff6a5c" : "#fff4ea";
     if (ref && ref.length === 2) {
@@ -1582,7 +1583,7 @@ function emphasize(key, n, hub = false) {
             [l.from, l.to].forEach((r) => {
                 if (r.length === 2 && !(r[0] === key && r[1] === n))
                     $(
-                        `.mem[data-k="${r[0]}"] .node[data-n="${r[1]}"]`,
+                        `.mem[data-k="${esc(r[0])}"] .node[data-n="${r[1]}"]`,
                         svg
                     )?.classList.add("peer");
             });
@@ -1929,7 +1930,7 @@ function patchMap() {
         it.m = m;
         it.nodes = m.nodes.length ? m.nodes : it.nodes;
         setTone(it.el, memberTone(m));
-        setTone($(`.hwire[data-k="${m.key}"]`, svg), memberTone(m));
+        setTone($(`.hwire[data-k="${esc(m.key)}"]`, svg), memberTone(m));
         m.nodes.forEach((n, j) => {
             const ne = $(`.node[data-n="${j}"]`, it.el);
             if (!ne) return;
@@ -2039,7 +2040,7 @@ function renderHome(detailsOnly = false) {
         [
             "直接点智能体办事",
             "点击上方连接图或右侧智能体，直接对话让它帮你执行任务。",
-            `<button class="btn primary" data-act="dispatch" data-id="${ready[0]?.id || ""}">${icon("agent")}开始对话</button>`,
+            `<button class="btn primary" data-act="dispatch" data-id="${esc(ready[0]?.id || "")}">${icon("agent")}开始对话</button>`,
         ],
     ][step];
     const details = `
@@ -2067,7 +2068,7 @@ function renderHome(detailsOnly = false) {
                       .map(
                           (a) => `
           <div class="mini-row"><span class="mono-avatar">${initials(a.name)}</span><div class="mini-copy"><strong>${esc(a.name)}</strong><span>${esc(executorName(a))} · ${a.is_owner ? "我接入的" : esc(a.owner_name)}</span></div>
-          <button class="btn small primary" data-act="dispatch" data-id="${a.id}">对话</button></div>`
+          <button class="btn small primary" data-act="dispatch" data-id="${esc(a.id)}">对话</button></div>`
                       )
                       .join("")}</div>`
                 : `<div class="quiet-empty"><p>现在没有在线的智能体。</p><button class="btn" data-act="new-agent">${icon("plus")}接入自己的</button></div>`
@@ -2081,7 +2082,7 @@ function renderHome(detailsOnly = false) {
                       .slice(0, 5)
                       .map(
                           (a) => `
-          <button class="mini-row as-button" data-act="open-record" data-id="${a.id}"><span class="mono-avatar ${a.kind === "device" ? "device" : ""}">${icon(a.kind === "device" ? "device" : "agent")}</span><div class="mini-copy"><strong>${esc(a.name)}</strong><span>${esc(stateInfo(a).next)}</span></div>${pill(a)}</button>`
+          <button class="mini-row as-button" data-act="open-record" data-id="${esc(a.id)}"><span class="mono-avatar ${a.kind === "device" ? "device" : ""}">${icon(a.kind === "device" ? "device" : "agent")}</span><div class="mini-copy"><strong>${esc(a.name)}</strong><span>${esc(stateInfo(a).next)}</span></div>${pill(a)}</button>`
                       )
                       .join("")}</div>`
                 : `<div class="quiet-empty"><p>${workspace.devices.length + own.length ? "都正常，没有要处理的。" : "你还没连接任何电脑或智能体。"}</p></div>`
@@ -2127,14 +2128,14 @@ function agentCard(a) {
         : receiveReady(a)
           ? ["dispatch", "对话"]
           : ["details", "看看状态"];
-    return `<article class="agent-card tone-${s.tone}" ${a.aid ? `data-card="${a.id}" title="点一下看详情"` : ""}>
+    return `<article class="agent-card tone-${s.tone}" ${a.aid ? `data-card="${esc(a.id)}" title="点一下看详情"` : ""}>
     <div class="card-top"><span class="mono-avatar large">${initials(a.name)}</span>${led(a)}</div>
     <h3>${esc(a.name)}</h3>
     <p class="card-meta">${esc(executorName(a))}<span>·</span>${own ? "我接入的" : esc(a.owner_name)}<span>·</span>${a.visibility === "private" ? `${icon("lock")}只有我` : `${icon("globe")}团队共享`}</p>
     ${capabilityTags(a)}
     ${workSummary(a)}
     <p class="card-desc">${esc(a.description || (own ? "还没写它擅长什么，可以在编辑里补上。" : "所有者没写说明，直接点“对话”试试看。"))}</p>
-    <footer><span class="card-hint">${esc(a.status === "ready" ? ago(a.last_seen) : s.next)}</span><span class="card-actions">${own ? `<button class="icon-btn" data-act="edit" data-id="${a.id}" aria-label="编辑" title="编辑">${icon("wrench")}</button>` : ""}${main[0] !== "details" && a.aid ? `<button class="btn small ghost" data-act="details" data-id="${a.id}">详情</button>` : ""}<button class="btn small ${main[0] === "dispatch" ? "primary" : ""}" data-act="${main[0]}" data-id="${a.id}">${main[1]}</button></span></footer>
+    <footer><span class="card-hint">${esc(a.status === "ready" ? ago(a.last_seen) : s.next)}</span><span class="card-actions">${own ? `<button class="icon-btn" data-act="edit" data-id="${esc(a.id)}" aria-label="编辑" title="编辑">${icon("wrench")}</button>` : ""}${main[0] !== "details" && a.aid ? `<button class="btn small ghost" data-act="details" data-id="${esc(a.id)}">详情</button>` : ""}<button class="btn small ${main[0] === "dispatch" ? "primary" : ""}" data-act="${main[0]}" data-id="${esc(a.id)}">${main[1]}</button></span></footer>
   </article>`;
 }
 function renderDirectory() {
@@ -2142,7 +2143,7 @@ function renderDirectory() {
     const v = view.directory,
         all = catalog();
     $("#content").innerHTML =
-        pageHead("Directory", "智能体", "点击任意可用智能体即可直接对话办事。") +
+        pageHead("智能体目录", "智能体", "点击任意可用智能体即可直接对话办事。") +
         `<div class="toolbar"><div class="chips" role="tablist" aria-label="筛选">${[
             ["all", "全部"],
             ["ready", "可用"],
@@ -2287,7 +2288,7 @@ function recordRow(a) {
 function renderMine() {
     shell();
     const list = route === "devices" ? workspace.devices : [...workspace.devices, ...workspace.own];
-    $("#content").innerHTML = pageHead("Connections", "我的连接", "每台电脑连接一次：先发任务，需要时再开启接收任务。", `<button class="btn primary" data-act="create">${icon("plus")}连接电脑</button>`) +
+    $("#content").innerHTML = pageHead("设备连接", "我的连接", "每台电脑连接一次：先发任务，需要时再开启接收任务。", `<button class="btn primary" data-act="create">${icon("plus")}连接电脑</button>`) +
     `<p class="tab-intro">能接收任务的连接也可以发任务，不需要重复安装。已有连接可在详情查看安装诊断。</p><div class="records">${list.map(recordRow).join("") || '<div class="empty"><h3>连接你的第一台电脑</h3><p>把安装说明交给电脑上的助手，它会按进度继续。</p><button class="btn primary" data-act="create">连接电脑</button></div>'}</div>`;
     on("[data-act=create]", "click", () => connectComputer());
     on("[data-act=to-directory]", "click", () => go("directory"));
@@ -2816,7 +2817,7 @@ async function interactions(a) {
               ? "同步于 " + isoAgo(new Date(list.sync_at * 1000).toISOString())
               : "已开启，等待第一次同步。";
         root.innerHTML = `<div class="ix-bar"><span>${esc(syncText)}</span>${owner ? `<label><input type="checkbox" id="ix-share" ${list.share_content ? "checked" : ""}> 让其他成员看到内容</label>` : !list.content_visible ? "<span>所有者没有公开内容，只显示对象和状态。</span>" : ""}</div>
-        <div class="ix-wrap"><div class="ix-list">${list.interactions.map((i) => `<button class="ix-item ${i.id === selected ? "on" : ""}" data-id="${i.id}"><strong>${i.role === "inbound" ? "← " : "→ "}${peerLabel(i)}</strong><span><em class="ix-state ${esc(i.state)}">${esc(IX_STATES[i.state] || i.state)}</em> · ${esc(isoAgo(i.updated_at))} · ${i.messages} 条</span>${i.goal ? `<span>${esc(clip(i.goal, 40))}</span>` : ""}</button>`).join("") || '<p class="ix-empty">还没有交互记录。</p>'}</div>
+        <div class="ix-wrap"><div class="ix-list">${list.interactions.map((i) => `<button class="ix-item ${i.id === selected ? "on" : ""}" data-id="${esc(i.id)}"><strong>${i.role === "inbound" ? "← " : "→ "}${peerLabel(i)}</strong><span><em class="ix-state ${esc(i.state)}">${esc(IX_STATES[i.state] || i.state)}</em> · ${esc(isoAgo(i.updated_at))} · ${i.messages} 条</span>${i.goal ? `<span>${esc(clip(i.goal, 40))}</span>` : ""}</button>`).join("") || '<p class="ix-empty">还没有交互记录。</p>'}</div>
         <div class="ix-thread" id="ix-thread"><p class="ix-empty">${list.content_visible ? "选一条看对话。" : "所有者没有公开对话内容。"}</p></div></div>`;
         if ($("#ix-share"))
             $("#ix-share").onchange = guard(async (el) => {
@@ -3009,7 +3010,7 @@ async function details(a) {
     ${!device ? `<div id="work-live" aria-live="polite">${workPanel(a)}</div>` : ""}
     ${runtimeBox(a, a.is_owner)}
     ${a.is_owner && (a.executor === "workbuddy" || a.kind === "device") && a.aid ? '<section class="cap-box" id="workbuddy-auth"><h3>WorkBuddy 授权</h3><p class="hint">正在读取授权状态…</p></section>' : ""}
-    ${a.is_owner ? `<section class="cap-box"><h3>安装进度与诊断</h3><p class="hint" id="install-summary" data-record="${a.id}">正在读取安装诊断…</p><button class="btn ghost" id="d-install-logs">查看安装日志</button>${device ? '<button class="btn ghost" id="d-enable-executor">也让这台电脑接收任务</button>' : '<p class="hint">这条连接也可发任务，不需要单独再连接电脑。</p>'}</section>` : ""}
+    ${a.is_owner ? `<section class="cap-box"><h3>安装进度与诊断</h3><p class="hint" id="install-summary" data-record="${esc(a.id)}">正在读取安装诊断…</p><button class="btn ghost" id="d-install-logs">查看安装日志</button>${device ? '<button class="btn ghost" id="d-enable-executor">也让这台电脑接收任务</button>' : '<p class="hint">这条连接也可发任务，不需要单独再连接电脑。</p>'}</section>` : ""}
     ${a.aid ? `<details class="reveal"><summary>技术信息</summary><p class="hint">节点编号（AID），用来认这台电脑，平时用不到。</p><pre class="code">${esc(a.aid)}</pre><p class="hint"><a href="/windows-repair.md" target="_blank" rel="noopener">Windows 连接修复说明</a></p></details>` : ""}
     <div class="form-actions">${a.is_owner ? '<button class="btn ghost" id="d-edit">编辑</button>' : ""}${!device && a.aid && (a.is_owner || a.visibility === "public") ? '<button class="btn ghost" id="d-ix">交互</button>' : ""}${a.is_owner && a.aid ? `<button class="btn ghost" id="d-repair">${icon("refresh")}继续安装 / 恢复连接</button>` : ""}${a.is_owner && !device && sendReady(a) && !receiveReady(a) ? '<button class="btn primary" id="d-send">去智能体页</button>' : ""}${a.is_owner && !a.aid ? '<button class="btn primary" id="d-setup">继续连接</button>' : (device ? sendReady(a) : receiveReady(a)) ? `<button class="btn primary" id="d-use">${device ? "去挑选" : "开始对话"}${icon("arrow")}</button>` : !a.is_owner ? '<button class="btn primary" id="d-others">换一个</button>' : ""}</div>`,
     });
@@ -3306,7 +3307,7 @@ async function renderMembers() {
     );
     $("#content").innerHTML =
         pageHead(
-            "Admin",
+            "管理",
             "成员",
             "新同事可以直接注册。忘了密码的，在这里生成一次性的重置链接。",
             `<button class="btn" data-act="copy-register">${icon("link")}复制注册链接</button>`
@@ -3498,7 +3499,7 @@ function renderGuide(publicPage = false) {
     } else {
         shell();
         $("#content").innerHTML =
-            pageHead("Help", "帮助", "从连上第一台电脑到派出第一个任务。") +
+            pageHead("使用指南", "帮助", "从连上第一台电脑到派出第一个任务。") +
             guideHtml();
     }
     $$("[data-jump]").forEach((a) =>
@@ -3560,7 +3561,7 @@ function assistantLog(v) {
             if (!a) return "";
             const target = find(a.agent_id),
                 text = a.kind === "delegate" ? a.args.goal : a.args.text;
-            return `<div class="chat-card ${esc(a.status)}"><header>${a.kind === "delegate" ? "要发" + (a.args.mode === "long" ? "长任务" : "任务") + "给" : "要追加一条消息给"} <strong>${esc(target ? target.name : "智能体")}</strong><span class="ix-state">${esc(ACTION_STATE[a.status] || a.status)}</span></header><pre>${esc(text)}${a.args.mode === "long" ? "\n\n验收：\n" + a.args.acceptance.map((x) => "· " + x).join("\n") + "\n预算：最多 " + a.args.max_hours + " 小时 · " + a.args.max_steps + " 步" : ""}</pre>${a.status === "pending" ? `<div class="form-actions"><button class="btn ghost" data-decide="reject" data-id="${a.id}">取消</button><button class="btn primary" data-decide="approve" data-id="${a.id}">确认发送${icon("arrow")}</button></div><p class="hint">点确认才会真的发出去。</p>` : ""}</div>`;
+            return `<div class="chat-card ${esc(a.status)}"><header>${a.kind === "delegate" ? "要发" + (a.args.mode === "long" ? "长任务" : "任务") + "给" : "要追加一条消息给"} <strong>${esc(target ? target.name : "智能体")}</strong><span class="ix-state">${esc(ACTION_STATE[a.status] || a.status)}</span></header><pre>${esc(text)}${a.args.mode === "long" ? "\n\n验收：\n" + a.args.acceptance.map((x) => "· " + x).join("\n") + "\n预算：最多 " + a.args.max_hours + " 小时 · " + a.args.max_steps + " 步" : ""}</pre>${a.status === "pending" ? `<div class="form-actions"><button class="btn ghost" data-decide="reject" data-id="${esc(a.id)}">取消</button><button class="btn primary" data-decide="approve" data-id="${esc(a.id)}">确认发送${icon("arrow")}</button></div><p class="hint">点确认才会真的发出去。</p>` : ""}</div>`;
         }
         return `<p class="chat-note ${d.kind === "error" ? "bad" : ""}">${esc(m.content)}</p>`;
     });
@@ -3576,7 +3577,7 @@ async function renderAssistant() {
     shell();
     $("#content").innerHTML =
         pageHead(
-            "Assistant",
+            "助手",
             "我的助手",
             "它用你的权限看目录和交互记录；要发给别的智能体的，都等你点确认。",
             '<button class="btn ghost" id="chat-reset">清空对话</button>'
@@ -3730,11 +3731,11 @@ async function authPage(kind = "login", t = "") {
     app.innerHTML = `<div class="auth">${sky()}
     <section class="auth-art">
       ${brand()}
-      <div class="auth-statement"><p class="kicker">Agent Space</p><h2>团队的智能体<br><span>都在这里</span></h2><p>点击连接图中的在线智能体即可直接对话办事，实时看到执行步骤；复杂 A2A 编排也可在 Codex 中协作。</p></div>
+      <div class="auth-statement"><p class="kicker">团队协作空间</p><h2>团队的智能体<br><span>都在这里</span></h2><p>点击连接图中的在线智能体即可直接对话办事，实时看到执行步骤；复杂 A2A 编排也可在 Codex 中协作。</p></div>
       <p class="auth-runtimes">${harnesses.map((h) => `<span>${esc(h.name.replace(" / 自定义 harness", ""))}</span>`).join("")}</p>
     </section>
     <section class="auth-area"><form class="auth-form form" novalidate>
-      <p class="kicker">${register ? (self ? "Sign up" : "Account") : "Sign in"}</p><h1>${title}</h1>
+      <p class="kicker">${register ? (self ? "注册" : "账户") : "欢迎回来"}</p><h1>${title}</h1>
       <p class="lead">${!register ? "用你的团队账号。" : reset ? "设好以后用新密码登录。" : setup ? "第一个账号是管理员。" : "填完就能用，不用等审批。"}</p>
       ${reset ? "" : `<label>用户名<input name="username" autocomplete="username" required maxlength="40" ${register ? 'pattern="[a-zA-Z0-9_.\\-]{3,40}" placeholder="3–40 位，字母数字或 _-."' : ""}></label>`}
       ${register && !reset ? '<label>显示名<input name="name" autocomplete="nickname" required maxlength="40" placeholder="大家看到的名字"></label>' : ""}
@@ -4900,7 +4901,7 @@ async function directSend(id) {
 
 async function renderAccessTokens() {
  directStop();const generation=directView.generation;const [result,agents]=await Promise.all([api("/api/access-tokens"),api("/api/chat/agents")]);if(route!=="api-access"||generation!==directView.generation)return;
- shell();$("#content").innerHTML=pageHead("API access","API 访问","为你的程序创建受限令牌，调用获授权的智能体。",'<button class="btn primary" id="token-new">创建令牌</button>')+`<section class="panel token-panel"><h2>访问令牌</h2><p class="hint">只开放所需智能体和权限。令牌到期或撤销后无法继续使用。</p><div class="token-list">${(result.tokens||[]).length?(result.tokens||[]).map(t=>`<article class="token-row"><div><h3>${esc(t.name)}</h3><code>${esc(t.prefix||"令牌")}${t.prefix?"…":""}</code><p>${esc((t.scopes||[]).map(s=>s==="chat:write"?"发送消息":"读取对话").join(" · "))}</p></div><div><span>${t.revoked?"已撤销":t.expired?"已过期":"有效"}</span><p>到期：${esc(tokenDate(t.expires_at))}</p><small>最近使用：${esc(t.last_used_at?tokenDate(t.last_used_at):"尚未使用")}</small></div><button class="btn ghost" data-revoke-token="${esc(t.id)}" ${t.revoked?"disabled":""}>撤销</button></article>`).join(""):'<div class="direct-empty"><h3>尚无令牌</h3><p>创建一个令牌，让你的程序接入 ANet。</p></div>'}</div></section><section class="panel token-panel"><h2>开始调用</h2><p class="hint">使用 HTTPS，通过 Authorization: Bearer 请求头传递令牌。不要把令牌放在网址里。</p><pre class="token-example">GET /api/v1/agents\nGET /api/v1/conversations\nPOST /api/v1/conversations\nGET /api/v1/conversations/{id}\nPOST /api/v1/conversations/{id}/messages</pre><p class="hint">继续对话时使用同一个会话编号。每条新消息使用唯一的 idempotency_key，查询状态时无需重发消息。</p></section>`;
+ shell();$("#content").innerHTML=pageHead("开发者","API 访问","为你的程序创建受限令牌，调用获授权的智能体。",'<button class="btn primary" id="token-new">创建令牌</button>')+`<section class="panel token-panel"><h2>访问令牌</h2><p class="hint">只开放所需智能体和权限。令牌到期或撤销后无法继续使用。</p><div class="token-list">${(result.tokens||[]).length?(result.tokens||[]).map(t=>`<article class="token-row"><div><h3>${esc(t.name)}</h3><code>${esc(t.prefix||"令牌")}${t.prefix?"…":""}</code><p>${esc((t.scopes||[]).map(s=>s==="chat:write"?"发送消息":"读取对话").join(" · "))}</p></div><div><span>${t.revoked?"已撤销":t.expired?"已过期":"有效"}</span><p>到期：${esc(tokenDate(t.expires_at))}</p><small>最近使用：${esc(t.last_used_at?tokenDate(t.last_used_at):"尚未使用")}</small></div><button class="btn ghost" data-revoke-token="${esc(t.id)}" ${t.revoked?"disabled":""}>撤销</button></article>`).join(""):'<div class="direct-empty"><h3>尚无令牌</h3><p>创建一个令牌，让你的程序接入 ANet。</p></div>'}</div></section><section class="panel token-panel"><h2>开始调用</h2><p class="hint">使用 HTTPS，通过 Authorization: Bearer 请求头传递令牌。不要把令牌放在网址里。</p><pre class="token-example">GET /api/v1/agents\nGET /api/v1/conversations\nPOST /api/v1/conversations\nGET /api/v1/conversations/{id}\nPOST /api/v1/conversations/{id}/messages</pre><p class="hint">继续对话时使用同一个会话编号。每条新消息使用唯一的 idempotency_key，查询状态时无需重发消息。</p></section>`;
  $("#token-new").onclick=()=>tokenCreate(agents.agents||[]);
  on("[data-revoke-token]","click",el=>{const id=el.dataset.revokeToken;openDialog({title:"撤销这个令牌？",sub:"使用该令牌的程序将无法继续访问 ANet。已有对话记录会保留。",body:'<p class="form-error" id="token-revoke-error" role="alert"></p><div class="form-actions"><button class="btn ghost" id="token-revoke-back">返回</button><button class="btn primary" id="token-revoke-confirm">确认撤销</button></div>'});$("#token-revoke-back").onclick=()=>modal.close();$("#token-revoke-confirm").onclick=async()=>{const b=$("#token-revoke-confirm");b.disabled=true;try{await api("/api/access-tokens/"+encodeURIComponent(id),"DELETE");modal.close();await renderAccessTokens();}catch(error){$("#token-revoke-error").textContent=error.message;b.disabled=false;}};});
 }
@@ -4976,7 +4977,7 @@ function showPageError(error) {
     }
     if ($("#content")) {
         $("#content").innerHTML =
-            pageHead("Error", "没加载出来", esc(error.message)) +
+            pageHead("出错了", "没加载出来", esc(error.message)) +
             `<div class="empty"><span class="seal big">!</span><p>再试一次，或者先看看帮助。</p><button class="btn primary" id="retry">重新加载</button></div>`;
         $("#retry").onclick = () => load().catch(showPageError);
     } else toast(error.message, "bad");

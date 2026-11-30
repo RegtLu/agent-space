@@ -18,7 +18,7 @@ powershell -NoProfile -File client/windows/desktop/build.ps1
 
 账户接入与对话服务在同一主机上运行，分别用 `agent-portal/account/account_sidecar.py` 和 `agent-portal/chat/chat_server.py` 启动。两者以 `--portal-code` 指向门户目录，共用上述门户环境变量和数据目录。部署使用 HTTPS 反向代理，把 `/api/client/` 转发到回环端口 8891，把 `/api/chat/` 和 `/api/v1/` 转发到回环端口 8892。完整对话还需要部署者配置有权限的 ANet 节点。
 
-下载页读取 `/api/desktop-release` 和 `/downloads/anet-config/0.3.0-preview.2/release.json`。自托管下载时，应将 Windows 安装包放入 `PORTAL_DESKTOP_DOWNLOADS` 指向的目录，并提供与实际文件匹配的 `desktop-release.json`。CLI 发布目录由反向代理提供文件；自托管 CLI 的引导脚本和发布校验值应指向该部署的 HTTPS 下载地址。直接安装当前公版时，从[线上下载页](https://124.222.173.36:8888/download)获取。
+下载页读取 `/api/desktop-release` 和 `/downloads/anet-config/<版本>/release.json`；CLI 版本取自 `/api/config` 的 `cli_release`（扫描 `PORTAL_CLI_DOWNLOADS`，默认 `<PORTAL_DESKTOP_DOWNLOADS>/anet-config` 下最新的版本目录），不可用时回退到 `download.js` 内置版本。自托管下载时，应将 Windows 安装包放入 `PORTAL_DESKTOP_DOWNLOADS` 指向的目录，并提供与实际文件匹配的 `desktop-release.json`。CLI 发布目录由反向代理提供文件；自托管 CLI 的引导脚本和发布校验值应指向该部署的 HTTPS 下载地址。直接安装当前公版时，从[线上下载页](https://124.222.173.36:8888/download)获取。
 
 在 `agent-portal` 下运行 `python -m unittest discover -s tests`。门户运行及文件权限回归以 POSIX 环境为主，Windows 专有的桌面及安装器在 Windows 验证。可用 `node --check static/app.js` 和 `node --check static/download.js` 检查前端脚本。
 

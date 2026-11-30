@@ -81,6 +81,22 @@ def release(root):
                 'capabilities_url': '/api/harness-capabilities'}
 
 
+def cli_release(root):
+    """Newest CLI release directory published under /downloads/anet-config/, if visible locally."""
+    base = Path(os.environ.get('PORTAL_CLI_DOWNLOADS',
+                               Path(os.environ.get('PORTAL_DESKTOP_DOWNLOADS', root / 'desktop-downloads')) / 'anet-config'))
+    try:
+        names = [p.name for p in base.iterdir() if re.fullmatch(r'\d+\.\d+\.\d+(-[A-Za-z]+\.\d+)?', p.name)
+                 and not p.is_symlink() and (p / 'release.json').is_file()]
+    except OSError:
+        return None
+    if not names:
+        return None
+    version = max(names, key=lambda v: ([int(n) for n in re.findall(r'\d+', v)[:3]], '-' not in v,
+                                        [int(n) for n in re.findall(r'\d+', v)[3:]]))
+    return {'version': version, 'base': '/downloads/anet-config/' + version + '/'}
+
+
 def capabilities(root):
     result = {'schema': CAPABILITY_SCHEMA, 'scope': 'desktop_adapter_contract',
               'node_readiness': 'requires_local_probe', 'remote_task_verified': False,
