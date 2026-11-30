@@ -198,4 +198,33 @@ assert.ok(attHtml.includes('<img src="/api/chat/conversations/aaa/files/bbb/0"')
 assert.ok(attHtml.includes('download="report.csv"'), 'file attachment should render download card');
 assert.ok(!attHtml.includes('javascript:'), 'non-chat URLs must be rejected in attachment renderer');
 
+// 9. Accessibility: one live region, hidden ticking timer, keyboard-resizable separator, modal drawer on narrow screens
+assert.ok(!liveHtml.includes('aria-live'), 'live card must not nest its own aria-live region');
+assert.ok(/id="direct-live-timer"[^>]*aria-hidden="true"/.test(liveHtml), 'elapsed timer must be aria-hidden');
+assert.ok(source.includes('role="log" aria-live="polite" aria-relevant="additions"'), 'message log is the single polite live region announcing additions');
+assert.ok(!source.includes('id="direct-status" role="status"'), 'status line must not be a second live region');
+assert.ok(/id="wb-resizer" role="separator" tabindex="0"[^>]*aria-valuenow=/.test(source), 'resizer must be focusable with aria-value*');
+assert.ok(source.includes('e.key === "ArrowLeft"') && source.includes('e.key === "ArrowRight"'), 'arrow keys must resize the drawer');
+assert.ok(source.includes('wb.setAttribute("aria-modal","true")') && source.includes('el.inert=modalMode'), 'narrow drawer must be modal with inert background');
+
+// 10. Drawer persists across navigation and returns focus on close
+const loadBody = source.slice(source.indexOf('async function load(fetchFirst = true)'), source.indexOf('function stopRefresh()'));
+assert.ok(!loadBody.includes('closeAgentChat()'), 'route changes must not close the chat drawer');
+assert.ok(source.includes('directDetachWorkbench()') && source.includes('directReattachWorkbench(keptWorkbench)'), 'shell() must keep the open drawer');
+assert.ok(source.includes('opener.focus('), 'closing the drawer must return focus to its opener');
+
+// 11. Incremental rendering, stream backoff, recovery and attachment limits
+assert.ok(!/log\.innerHTML\s*=\s*msgHtml/.test(source), 'message history must not be rebuilt on every progress event');
+assert.ok(source.includes('data-msg-id='), 'messages are keyed by id');
+assert.ok(liveHtml.includes('data-live-part="feed"') && liveHtml.includes('data-live-part="title"'), 'live card exposes patchable parts');
+assert.ok(source.includes('Math.min(30000,1000*2**'), 'stream reconnect uses exponential backoff capped at 30s');
+assert.ok(source.includes('有新消息 ↓'), 'new-message jump button exists');
+const failedHtml = context.directMessageHtml({ id: 'm1', role: 'user', text: 'hi', state: 'failed' }, { state: 'failed' }, false);
+assert.ok(failedHtml.includes('data-retry-msg="m1"') && failedHtml.includes('重新发送'), 'failed user message offers resend');
+const unknownHtml = context.directMessageHtml({ id: 'm2', role: 'user', text: 'hi', state: 'unknown' }, { state: 'unknown' }, true);
+assert.ok(unknownHtml.includes('data-query-status="m2"') && unknownHtml.includes('查询状态'), 'unconfirmed message offers status query');
+assert.ok(!context.directMessageHtml({ id: 'm3', role: 'user', text: '<b>x</b>', state: 'failed' }, { state: 'failed' }, true).includes('data-retry-msg'), 'no resend while another message is busy');
+assert.equal(vm.runInContext('DIRECT_ATT_MAX_FILE', context), 2000000);
+assert.ok(vm.runInContext('DIRECT_ATT_LIMIT_TEXT', context).includes('2 MB') && source.includes('${DIRECT_ATT_LIMIT_TEXT}）· Enter 发送'), 'composer hint shows attachment limits');
+
 console.log('direct chat UI: live scrolling feed, auto-effort, auth preflight, multimodal attachments, map flow, rich Markdown/LaTeX, resizer, and XSS tests passed');

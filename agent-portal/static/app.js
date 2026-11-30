@@ -357,6 +357,7 @@ function brand() {
 }
 function shell() {
     const items = NAV.filter(([id]) => id !== "members" || me.role === "admin");
+    const keptWorkbench = directDetachWorkbench();
     app.innerHTML = `<div class="frame">
     <header class="masthead"><div class="masthead-row">
       ${brand()}
@@ -373,6 +374,7 @@ function shell() {
     <aside id="agent-workbench" class="agent-workbench" hidden aria-label="智能体对话工作台"></aside>
     <footer class="colophon"><span>AGENT SPACE</span><span>点击连接图中的智能体即可直接对话办事 · 复杂 A2A 编排可在 Codex 中进行</span><a href="/download">下载客户端</a><a href="/docs/anet-api-v1.txt">API 文档</a><a href="#guide">帮助</a></footer>
   </div>`;
+    directReattachWorkbench(keptWorkbench);
     $("#logout").onclick = guard(async () => {
         await api("/api/auth/logout", "POST", {});
         stopRefresh();
@@ -3892,7 +3894,7 @@ async function connectPage(t) {
 }
 
 /* Direct conversations and scoped API credentials. This file is embedded into app.js. */
-const directView = { selected: null, drawerOpen: false, agent: null, drafts: new Map(), stagedFiles: new Map(), agents: [], threads: [], timer: null, tickTimer: null, es: null, generation: 0, submitting: false, polling: null, currentThread: null, busySince: null, wide: false, lastMapStepCount: 0, lastMapTaskState: "" };
+const directView = { opener: null, esRetry: 0, esRetryTimer: null, unconfirmed: null, sendingStaged: null, canceling: null, selected: null, drawerOpen: false, agent: null, drafts: new Map(), stagedFiles: new Map(), agents: [], threads: [], timer: null, tickTimer: null, es: null, generation: 0, submitting: false, polling: null, currentThread: null, busySince: null, wide: false, lastMapStepCount: 0, lastMapTaskState: "" };
 
 /* ---- Self-contained XSS-safe Markdown + W3C MathML LaTeX Renderer ---- */
 const LATEX_SYMS = {
@@ -4493,11 +4495,15 @@ function directLiveCard(thread,busy) {
  const detail=directCleanStepDetail(act?.detail||"");
  const elapsed=typeof p.elapsed_s==="number"&&p.elapsed_s>0?Math.max(p.elapsed_s,directView.busySince?(Date.now()-directView.busySince)/1000:0):(directView.busySince?(Date.now()-directView.busySince)/1000:0);
  const pills=directRenderUsage(p.usage,p.session_reused||thread.session_active,elapsed,p.model,p.reasoning_effort,p.profile_name);
- const effectiveSteps=(Array.isArray(p.steps)&&p.steps.length)?p.steps:[{kind:"session",label:headline,detail:detail||"正在与远端节点保持实时连接…",at:Math.floor(Date.now()/1000)}];
- const stepsHtml=`<div class="direct-live-feed" id="direct-live-feed">${directRenderSteps(effectiveSteps,true)}</div>`;
+ const effectiveSteps=(Array.isArray(p.steps)&&p.steps.length)?p.steps:[{kind:"session",label:headline,detail:detail||"正在与远端节点保持实时连接…"}];
+ const stepsHtml=`<div class="direct-live-feed" id="direct-live-feed" data-live-part="feed">${directRenderSteps(effectiveSteps,true)}</div>`;
  const previewHtml=p.preview?`<div class="direct-preview"><div class="direct-preview-head">实时输出预览</div><div class="direct-preview-rich md-body">${directFormatRich(p.preview)}</div></div>`:"";
- const cancelBtn=thread.can_cancel?`<button class="btn ghost direct-cancel-btn" type="button" id="direct-cancel">取消执行</button>`:"";
- return `<section class="direct-live-card" aria-live="polite"><div class="direct-shimmer-bar" aria-hidden="true"><i></i></div><div class="direct-live-head"><span class="direct-pulse" aria-hidden="true"></span><div class="direct-live-title"><strong>${esc(headline)}</strong>${detail?`<code>${esc(detail)}</code>`:""}</div><span class="direct-live-timer" id="direct-live-timer">${esc(directDuration(elapsed))}</span>${cancelBtn}</div>${pills?`<div class="direct-pills">${pills}</div>`:""}${stepsHtml}${previewHtml}<div class="direct-live-subhint" id="direct-live-subhint">实时流持续滚动刷新中 · 已累计 ${effectiveSteps.length} 个进展节点</div></section>`;
+ const canceling=directView.canceling===thread.id;
+ const cancelBtn=thread.can_cancel?`<button class="btn ghost direct-cancel-btn" type="button" id="direct-cancel" ${canceling?"disabled":""}>${canceling?"取消中…":"取消执行"}</button>`:"";
+ // The message log is the only live region. Fast-changing parts (timer, usage pills, preview of the
+ // answer that is announced once it lands) are hidden from assistive tech to avoid chatter; new
+ // timeline steps are appended in place and announced as additions.
+ return `<section class="direct-live-card" aria-label="执行进度"><div class="direct-shimmer-bar" aria-hidden="true"><i></i></div><div class="direct-live-head"><span class="direct-pulse" aria-hidden="true"></span><div class="direct-live-title" data-live-part="title"><strong>${esc(headline)}</strong>${detail?`<code>${esc(detail)}</code>`:""}</div><span class="direct-live-timer" id="direct-live-timer" data-live-part="timer" aria-hidden="true">${esc(directDuration(elapsed))}</span><span class="direct-live-cancel" data-live-part="cancel">${cancelBtn}</span></div><div class="direct-pills" data-live-part="pills" aria-hidden="true"${pills?"":" hidden"}>${pills}</div>${stepsHtml}<div class="direct-live-preview" data-live-part="preview" aria-hidden="true">${previewHtml}</div><div class="direct-live-subhint" id="direct-live-subhint" data-live-part="subhint" aria-hidden="true">实时流持续滚动刷新中 · 已累计 ${effectiveSteps.length} 个进展节点</div></section>`;
 }
 function directTraceBlock(thread) {
  if(!directTerminal(thread)||!thread.last_trace)return "";
@@ -4507,18 +4513,97 @@ function directTraceBlock(thread) {
  if(!pills&&!stepsHtml)return "";
  return `<details class="direct-trace"><summary><span class="direct-trace-title">对端执行轨迹${t.steps?.length?`（${t.steps.length} 步）`:""}</span><span class="direct-pills">${pills}</span></summary>${stepsHtml}</details>`;
 }
+function directFragment(html) { const tpl=document.createElement("template");tpl.innerHTML=html;return tpl.content; }
+function directScrollState(el) { return el?{top:el.scrollTop,bottom:el.scrollHeight-el.scrollTop-el.clientHeight<24}:null; }
+function directRestoreScroll(el,state,forceBottom=false) { if(!el)return;if(forceBottom||!state||state.bottom)el.scrollTop=el.scrollHeight;else el.scrollTop=state.top; }
+function directPatchFeed(cur,next) {
+ // Append only new timeline steps (also handles a rolling window that drops the oldest steps), so
+ // the log announces just the additions and the feed keeps its scroll position.
+ const curOl=cur.querySelector("ol"),nextOl=next.querySelector("ol");
+ if(!curOl||!nextOl){cur.innerHTML=next.innerHTML;return;}
+ const a=[...curOl.children],b=[...nextOl.children];
+ let k=0;
+ const matchesFrom=start=>{const n=a.length-start;if(n>b.length)return false;for(let j=0;j<n;j++)if(a[start+j].textContent!==b[j].textContent)return false;return true;};
+ while(k<a.length&&!matchesFrom(k))k++;
+ if(k>=a.length&&a.length){curOl.replaceWith(nextOl);return;}
+ for(let i=0;i<k;i++)a[i].remove();
+ const kept=a.slice(k);
+ kept.forEach((li,j)=>{if(li.className!==b[j].className)li.className=b[j].className;});
+ for(const li of b.slice(kept.length))curOl.appendChild(li);
+ if(curOl.className!==nextOl.className)curOl.className=nextOl.className;
+}
+function directPatchLive(slot,html) {
+ if(!html){if(slot.firstChild)slot.replaceChildren();return false;}
+ const card=slot.firstElementChild;
+ if(!card){slot.innerHTML=html;const feed=$(".direct-live-feed",slot);if(feed)feed.scrollTop=feed.scrollHeight;return true;}
+ const next=directFragment(html).firstElementChild;
+ for(const part of next.querySelectorAll("[data-live-part]")){
+  const cur=card.querySelector(`[data-live-part="${part.dataset.livePart}"]`);
+  if(!cur){slot.replaceChildren(next);return false;}
+  if(cur.hidden!==part.hidden)cur.hidden=part.hidden;
+  if(cur.innerHTML===part.innerHTML)continue;
+  const scroller=cur.classList.contains("direct-live-feed")?cur:cur.querySelector(".direct-preview-rich");
+  const sc=directScrollState(scroller);
+  if(part.dataset.livePart==="feed")directPatchFeed(cur,part);
+  else cur.innerHTML=part.innerHTML;
+  directRestoreScroll(cur.classList.contains("direct-live-feed")?cur:cur.querySelector(".direct-preview-rich"),sc,!scroller);
+ }
+ return false;
+}
+function directMessageHtml(m,thread,busy) {
+ const isUser=m.role==="user",isAgent=m.role==="assistant";
+ const who=isUser?"你":isAgent?esc(directView.agent?.name||"智能体"):"系统提示";
+ const timeStr=m.created_at?directUpdatedAt(m.created_at):"";
+ const stateLabel=m.state?(m.state==="completed"&&!isAgent?(isUser?"已发送":"已结束"):m.state==="completed"?"":directState(m.state)):"";
+ const attHtml=directRenderAttachments(m);
+ const mid=esc(m.id||"");
+ const actions=[];
+ if(m.id&&["unknown","unverified"].includes(m.state))actions.push(`<button class="btn ghost small direct-msg-action" type="button" data-query-status="${mid}">查询状态</button>`);
+ if(isUser&&m.id&&["failed","rejected"].includes(m.state)&&!busy)actions.push(`<button class="btn ghost small direct-msg-action" type="button" data-retry-msg="${mid}" title="以新的请求编号重新发送这条消息">重新发送</button>`);
+ return `<article class="direct-message ${isUser?"from-user":isAgent?"from-agent":"from-system"}${["failed","rejected"].includes(m.state)?" is-failed":""}" data-msg-id="${mid}"><div class="direct-message-label"><span class="direct-role-chip"><i class="direct-role-dot"></i><b>${who}</b>${timeStr?`<time>${esc(timeStr)}</time>`:""}</span>${isAgent?`<button class="direct-copy-btn" type="button" data-copy-msg="${mid}" title="复制整条回复">${icon("copy")}复制</button>`:""}</div><div class="direct-message-text md-body">${directFormatRich(m.text)}${attHtml}</div>${stateLabel?`<small>${esc(stateLabel)}</small>`:""}${actions.length?`<div class="direct-msg-actions">${actions.join("")}</div>`:""}</article>`;
+}
 function directApplyWorkbenchWidth(px, persist = false) {
  if (typeof document === "undefined" || typeof window === "undefined") return;
  const maxW = Math.max(400, window.innerWidth - 36);
  const clamped = Math.round(Math.min(maxW, Math.max(380, px)));
  document.documentElement.style.setProperty("--wb-width", `${clamped}px`);
+ directSyncResizerAria(clamped);
  if (persist && typeof localStorage !== "undefined") {
   try { localStorage.setItem("anet-wb-width", String(clamped)); } catch {}
  }
 }
+function directSyncResizerAria(px) {
+ if (typeof document === "undefined" || typeof window === "undefined") return;
+ const handle = document.getElementById("wb-resizer");
+ if (!handle) return;
+ const wb = document.getElementById("agent-workbench");
+ const now = Math.round(px || (wb ? wb.getBoundingClientRect().width : 520));
+ handle.setAttribute("aria-valuemin", "380");
+ handle.setAttribute("aria-valuemax", String(Math.max(400, window.innerWidth - 36)));
+ handle.setAttribute("aria-valuenow", String(now));
+ handle.setAttribute("aria-valuetext", `${now} 像素宽`);
+}
 function directBindResizer(wb) {
  const handle = $("#wb-resizer", wb);
  if (!handle || typeof window === "undefined") return;
+ directSyncResizerAria();
+ handle.onkeydown = e => {
+  const step = e.shiftKey ? 96 : 32;
+  const cur = wb.getBoundingClientRect().width;
+  let next = null;
+  // The drawer is docked right, so moving the separator left widens it.
+  if (e.key === "ArrowLeft") next = cur + step;
+  else if (e.key === "ArrowRight") next = cur - step;
+  else if (e.key === "Home") next = 380;
+  else if (e.key === "End") next = window.innerWidth - 36;
+  if (next === null) return;
+  e.preventDefault();
+  directView.wide = false;
+  const expandBtn = $("#wb-expand", wb);
+  if (expandBtn) { expandBtn.classList.remove("active"); expandBtn.textContent = "宽屏"; }
+  directApplyWorkbenchWidth(next, true);
+  if (typeof route !== "undefined" && route === "start" && $("#map-slot")) drawMap();
+ };
  let startX = 0, startW = 520, dragging = false;
  handle.onpointerdown = e => {
   if (e.button !== 0 && e.pointerType === "mouse") return;
@@ -4557,6 +4642,8 @@ function directBindResizer(wb) {
   if (typeof route !== "undefined" && route === "start" && $("#map-slot")) drawMap();
  };
 }
+const DIRECT_ATT_MAX_COUNT = 4, DIRECT_ATT_MAX_FILE = 2_000_000, DIRECT_ATT_MAX_TOTAL = 2_100_000;
+const DIRECT_ATT_LIMIT_TEXT = "最多 4 个附件，单个 ≤ 2 MB，合计 ≤ 2.1 MB";
 function directReadFileAsAttachment(file) {
  return new Promise((resolve, reject) => {
   if (!file) return reject(new Error("无效文件"));
@@ -4588,7 +4675,7 @@ function directReadFileAsAttachment(file) {
    img.src = url;
    return;
   }
-  if (file.size > 2_000_000) return reject(new Error(`文件「${file.name}」超过 2 MB 上限`));
+  if (file.size > DIRECT_ATT_MAX_FILE) return reject(new Error(`文件「${file.name}」（${directFormatBytes(file.size)}）超过单个 2 MB 上限。${DIRECT_ATT_LIMIT_TEXT}`));
   const reader = new FileReader();
   reader.onload = () => {
    const dataUrl = String(reader.result || "");
@@ -4605,8 +4692,11 @@ function directRenderStagedBar(cid) {
  if (!bar) return;
  const list = directView.stagedFiles.get(cid) || [];
  if (!list.length) { bar.innerHTML = ""; return; }
- bar.innerHTML = `<div class="direct-staged-strip">${list.map((a, idx) => `<div class="direct-staged-chip">${a.previewUrl ? `<img src="${esc(a.previewUrl)}" alt="">` : "<span>📎</span>"}<b>${esc(clip(a.name, 22))}</b><small>${esc(directFormatBytes(a.bytes))}</small><button type="button" data-rm-att="${idx}" aria-label="移除附件">✕</button></div>`).join("")}</div>`;
+ const sending = directView.sendingStaged === cid;
+ const total = list.reduce((sum, a) => sum + (a.bytes || 0), 0);
+ bar.innerHTML = `<div class="direct-staged-strip${sending ? " is-sending" : ""}" ${sending ? 'aria-busy="true"' : ""}>${list.map((a, idx) => `<div class="direct-staged-chip${sending ? " is-sending" : ""}">${a.previewUrl ? `<img src="${esc(a.previewUrl)}" alt="">` : "<span aria-hidden=\"true\">📎</span>"}<b>${esc(clip(a.name, 22))}</b><small>${sending ? "发送中…" : esc(directFormatBytes(a.bytes))}</small><button type="button" data-rm-att="${idx}" aria-label="移除附件 ${esc(a.name)}" ${sending ? "disabled" : ""}>✕</button></div>`).join("")}<span class="direct-staged-total">${list.length}/${DIRECT_ATT_MAX_COUNT} · 合计 ${esc(directFormatBytes(total))} / 2.1 MB</span></div>`;
  on("[data-rm-att]", "click", el => {
+  if (directView.sendingStaged === cid) return;
   const arr = directView.stagedFiles.get(cid) || [];
   arr.splice(Number(el.dataset.rmAtt), 1);
   directView.stagedFiles.set(cid, arr);
@@ -4616,10 +4706,11 @@ function directRenderStagedBar(cid) {
 async function directStageFiles(cid, fileList) {
  const existing = directView.stagedFiles.get(cid) || [];
  for (const f of [...(fileList || [])]) {
-  if (existing.length >= 4) { toast("单条消息最多添加 4 个附件", "bad"); break; }
+  if (directView.sendingStaged === cid) { toast("附件正在发送，请稍候再添加", "bad"); break; }
+  if (existing.length >= DIRECT_ATT_MAX_COUNT) { toast(`单条消息最多添加 ${DIRECT_ATT_MAX_COUNT} 个附件（${DIRECT_ATT_LIMIT_TEXT}）`, "bad"); break; }
   const item = await directReadFileAsAttachment(f);
   const totalBytes = existing.reduce((s, x) => s + x.bytes, 0) + item.bytes;
-  if (totalBytes > 2_100_000) { toast("附件总大小请控制在 2 MB 以内", "bad"); break; }
+  if (totalBytes > DIRECT_ATT_MAX_TOTAL) { toast(`附件合计 ${directFormatBytes(totalBytes)}，超过 2.1 MB 上限（${DIRECT_ATT_LIMIT_TEXT}）`, "bad"); break; }
   existing.push(item);
  }
  directView.stagedFiles.set(cid, existing);
@@ -4631,16 +4722,25 @@ function directAutoGrowTextarea(box) {
  box.style.height = Math.min(200, Math.max(54, box.scrollHeight)) + "px";
 }
 function directCloseStream() { if(directView.es){try{directView.es.close();}catch{}directView.es=null;} }
+function directNeedsWatch(thread,id) { return Boolean(directBusy(thread||{})||directPending(id)||directView.submitting||(thread?.queued_messages&&thread.queued_messages.length>0)); }
+function directStreamRelevant(generation,id) { return generation===directView.generation&&directActive()&&directView.selected===id; }
 function directConnectStream(generation,id) {
  directCloseStream();
- if(typeof EventSource==="undefined"||!directActive()||generation!==directView.generation||directView.selected!==id)return false;
+ clearTimeout(directView.esRetryTimer);directView.esRetryTimer=null;
+ if(typeof EventSource==="undefined"||!directStreamRelevant(generation,id))return false;
  try{
   const es=new EventSource("/api/chat/conversations/"+encodeURIComponent(id)+"/events");
   directView.es=es;
+  es.onopen=()=>{
+   if(directView.es!==es)return;
+   // Connected again: stop the fallback polling and reset the backoff.
+   directView.esRetry=0;clearTimeout(directView.timer);directView.timer=null;
+  };
   const onData=ev=>{
-   if(generation!==directView.generation||!directActive()||directView.selected!==id){directCloseStream();return;}
+   if(!directStreamRelevant(generation,id)){directCloseStream();return;}
    try{
     const thread=JSON.parse(ev.data);
+    directView.esRetry=0;
     if(directTerminal(thread)&&!(thread.queued_messages&&thread.queued_messages.length))directCloseStream();
     directDraw(thread);
     const error=$("#direct-error");if(error?._directPollingError){error.textContent="";error._directPollingError=false;}
@@ -4649,29 +4749,75 @@ function directConnectStream(generation,id) {
   es.addEventListener("snapshot",onData);
   es.addEventListener("update",onData);
   es.onerror=()=>{
+   if(directView.es!==es)return;
    directCloseStream();
-   if(generation===directView.generation&&directActive()&&directView.selected===id){
-    directSchedule(directView.currentThread||{state:"working"},generation,id,1500);
-   }
+   if(!directStreamRelevant(generation,id))return;
+   const thread=directView.currentThread||{state:"working"};
+   // Poll only while disconnected, and retry the stream with exponential backoff (1s, 2s, 4s … 30s).
+   directSchedule(thread,generation,id,1500);
+   if(!directNeedsWatch(thread,id))return;
+   const delay=Math.min(30000,1000*2**Math.min(directView.esRetry||0,5));
+   directView.esRetry=(directView.esRetry||0)+1;
+   clearTimeout(directView.esRetryTimer);
+   directView.esRetryTimer=setTimeout(()=>{
+    directView.esRetryTimer=null;
+    if(directView.es||!directStreamRelevant(generation,id))return;
+    if(directNeedsWatch(directView.currentThread,id))directConnectStream(generation,id);
+   },delay);
   };
   return true;
  }catch{return false;}
 }
 function directSchedule(thread,generation,id,delay=1500) {
  clearTimeout(directView.timer);directView.timer=null;
- const needsWatch=directBusy(thread)||directPending(id)||directView.submitting||(thread.queued_messages&&thread.queued_messages.length>0);
- if(directActive()&&generation===directView.generation&&directView.selected===id&&needsWatch){
+ if(directStreamRelevant(generation,id)&&directNeedsWatch(thread,id)){
   if(!directView.es)directView.timer=setTimeout(()=>directPoll(generation,id),delay);
  }
 }
-function directStop() { clearTimeout(directView.timer); clearInterval(directView.tickTimer); directView.tickTimer=null; directCloseStream(); directView.generation++; }
+function directStop() { clearTimeout(directView.timer); clearTimeout(directView.esRetryTimer); directView.esRetryTimer=null; directView.esRetry=0; clearInterval(directView.tickTimer); directView.tickTimer=null; directCloseStream(); directView.generation++; }
+function directNarrow() { return typeof window!=="undefined"&&typeof window.matchMedia==="function"&&window.matchMedia("(max-width: 760px)").matches; }
+function directSyncModal() {
+ // On narrow screens the drawer covers the page, so treat it as a modal dialog.
+ if(typeof document==="undefined")return;
+ const wb=document.getElementById("agent-workbench");if(!wb)return;
+ const modalMode=Boolean(directView.drawerOpen&&directNarrow());
+ if(modalMode){wb.setAttribute("role","dialog");wb.setAttribute("aria-modal","true");}
+ else{wb.removeAttribute("role");wb.removeAttribute("aria-modal");}
+ for(const el of wb.parentElement?.children||[])if(el!==wb)el.inert=modalMode;
+}
+if(typeof window!=="undefined"&&typeof window.matchMedia==="function"){
+ const mq=window.matchMedia("(max-width: 760px)");
+ if(mq.addEventListener)mq.addEventListener("change",()=>directSyncModal());
+}
+function directDetachWorkbench() {
+ // Called by shell() before the page frame is rebuilt so an open drawer survives route changes.
+ if(typeof document==="undefined"||!directView.drawerOpen)return null;
+ const wb=document.getElementById("agent-workbench");if(!wb)return null;
+ const active=document.activeElement;
+ return {wb,focus:active&&wb.contains(active)?active:null};
+}
+function directReattachWorkbench(kept) {
+ if(!kept)return;
+ const fresh=document.getElementById("agent-workbench");
+ if(fresh&&fresh!==kept.wb)fresh.replaceWith(kept.wb);
+ directSyncModal();
+ if(kept.focus&&kept.focus.isConnected)kept.focus.focus({preventScroll:true});
+}
 function closeAgentChat() {
- directView.drawerOpen=false;directView.agent=null;directView.selected=null;directView.currentThread=null;directView.busySince=null;
+ const wasOpen=directView.drawerOpen;
+ directView.drawerOpen=false;directView.agent=null;directView.selected=null;directView.currentThread=null;directView.busySince=null;directView.canceling=null;
  directStop();
  if(typeof document!=="undefined"){
   document.body?.classList.remove("workbench-open","wb-dragging");
   const wb=document.getElementById("agent-workbench");
+  const focusInside=wb&&wb.contains(document.activeElement);
+  directSyncModal();
   if(wb){wb.hidden=true;wb.innerHTML="";}
+  const opener=directView.opener;directView.opener=null;
+  if(wasOpen&&(focusInside||document.activeElement===document.body)){
+   if(opener&&opener.isConnected&&typeof opener.focus==="function")opener.focus({preventScroll:true});
+   else $("#content h1")?.focus({preventScroll:true});
+  }
   if(typeof route!=="undefined"&&route==="start"&&$("#map-slot"))setTimeout(()=>{if($("#map-slot"))drawMap();},240);
  }
 }
@@ -4681,8 +4827,10 @@ async function openAgentChat(agentOrId,opts={}) {
  if(!receiveReady(agent))return details(agent);
  const wb=$("#agent-workbench");
  if(!wb)return;
+ const activeEl=document.activeElement;
+ if(activeEl&&activeEl!==document.body&&!wb.contains(activeEl))directView.opener=activeEl;
  directStop();
- directView.drawerOpen=true;directView.agent=agent;directView.currentThread=null;directView.busySince=null;
+ directView.drawerOpen=true;directView.agent=agent;directView.currentThread=null;directView.busySince=null;directView.canceling=null;
  const generation=directView.generation;
  if (typeof localStorage !== "undefined") {
   const savedW = Number(localStorage.getItem("anet-wb-width") || 0);
@@ -4690,8 +4838,9 @@ async function openAgentChat(agentOrId,opts={}) {
  }
  wb.hidden=false;
  document.body.classList.add("workbench-open");
+ directSyncModal();
  if(route==="start"&&$("#map-slot"))setTimeout(()=>{if($("#map-slot")&&directView.drawerOpen)drawMap();},240);
- wb.innerHTML=`<div class="wb-resizer" id="wb-resizer" role="separator" aria-orientation="vertical" title="左右拖拽调整对话框宽度（双击恢复默认）"><i></i></div><header class="wb-head"><div class="wb-agent"><span class="mono-avatar">${initials(agent.name)}</span><div><div class="wb-title-row"><strong>${esc(agent.name)}</strong><span class="pill ok"><i></i>在线</span></div><small>${esc(executorName(agent))}${agent.is_owner?" · 我的节点":" · "+esc(agent.owner_name)}</small></div></div><div class="wb-head-actions"><button class="icon-btn" id="wb-close" type="button" aria-label="关闭对话工作台">✕</button></div></header><div class="direct-empty"><p>正在连接 ${esc(agent.name)} 的对话会话…</p></div>`;
+ wb.innerHTML=`<div class="wb-resizer" id="wb-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整对话框宽度" aria-valuemin="380" aria-valuemax="1200" aria-valuenow="520" title="左右拖拽或用方向键调整对话框宽度（双击恢复默认）"><i aria-hidden="true"></i></div><header class="wb-head"><div class="wb-agent"><span class="mono-avatar">${initials(agent.name)}</span><div><div class="wb-title-row"><strong>${esc(agent.name)}</strong><span class="pill ok"><i></i>在线</span></div><small>${esc(executorName(agent))}${agent.is_owner?" · 我的节点":" · "+esc(agent.owner_name)}</small></div></div><div class="wb-head-actions"><button class="icon-btn" id="wb-close" type="button" aria-label="关闭对话工作台">✕</button></div></header><div class="direct-empty"><p>正在连接 ${esc(agent.name)} 的对话会话…</p></div>`;
  directBindResizer(wb);
  $("#wb-close").onclick=closeAgentChat;
  try{
@@ -4730,20 +4879,21 @@ async function openAgentChat(agentOrId,opts={}) {
    <label class="wb-select-chip" title="选择对端智能体使用的模型"><span>模型</span><select id="wb-model-select">${renderModelOptions(effCat,modelPref.model)}</select></label>
    <div class="wb-effort-group" id="wb-effort-group" role="group" aria-label="推理强度">${renderEffortButtons(effCat,modelPref.effort)}</div>
   </div>`:"";
-  wb.innerHTML=`<div class="wb-resizer" id="wb-resizer" role="separator" aria-orientation="vertical" title="左右拖拽调整对话框宽度（双击恢复默认）"><i></i></div>
+  wb.innerHTML=`<div class="wb-resizer" id="wb-resizer" role="separator" tabindex="0" aria-orientation="vertical" aria-label="调整对话框宽度" aria-valuemin="380" aria-valuemax="1200" aria-valuenow="520" title="左右拖拽或用方向键调整对话框宽度（双击恢复默认）"><i aria-hidden="true"></i></div>
   <header class="wb-head">
    <div class="wb-agent"><span class="mono-avatar wb-avatar-glow">${initials(agent.name)}</span><div><div class="wb-title-row"><strong>${esc(agent.name)}</strong><span id="direct-mode-badge"></span></div><small>${esc(executorName(agent))}${readyProfileCount>1?` · ${readyProfileCount} 个就绪角色可切换`:" · 直接操控执行"}${agent.description?" · "+esc(clip(agent.description,24)):""}</small></div></div>
    <div class="wb-head-actions"><button class="btn small ghost ${directView.wide?"active":""}" id="wb-expand" type="button" title="切换宽屏阅读或标准分栏">${directView.wide?"还原":"宽屏"}</button><button class="btn small ghost" id="wb-new-thread" type="button" title="新开一轮对话">${icon("plus")}新对话</button><button class="btn small ghost" id="wb-agent-details" type="button" title="查看节点与诊断">详情</button><button class="btn small ghost" id="direct-refresh" type="button" aria-label="刷新当前对话">${icon("refresh")}</button><button class="icon-btn" id="wb-close" type="button" aria-label="关闭对话工作台">✕</button></div>
   </header>
   ${matching.length>1?`<div class="wb-thread-bar"><label for="wb-thread-select">历史对话</label><select id="wb-thread-select">${matching.map(t=>`<option value="${esc(t.id)}" ${t.id===cid?"selected":""}>${esc(t.title||agent.name)} · ${esc(directThreadState(t))}</option>`).join("")}</select></div>`:""}
-  <div class="direct-messages wb-messages" id="direct-messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
+  <div class="wb-log-wrap"><div class="direct-messages wb-messages" id="direct-messages" role="log" aria-live="polite" aria-relevant="additions" aria-label="对话记录" tabindex="0"></div><button class="direct-new-msgs" id="direct-new-msgs" type="button" hidden>有新消息 ↓</button></div>
   <div class="direct-composer wb-composer">
    <div id="direct-queue-bar"></div>
    ${modelBarHtml}
    <div id="direct-attach-bar"></div>
-   <div class="direct-status-row"><div class="direct-status" id="direct-status" role="status"></div><span class="wb-shortcut-hint">支持粘贴截图 / 拖拽文件 · Enter 发送</span></div>
+   <div class="direct-status-row"><div class="direct-status" id="direct-status"></div><span class="wb-shortcut-hint">支持粘贴截图 / 拖拽文件（${DIRECT_ATT_LIMIT_TEXT}）· Enter 发送</span></div>
    <p class="form-error" id="direct-error" role="alert"></p>
-   <form id="direct-form" class="wb-input-shell"><input type="file" id="wb-file-input" hidden multiple accept="image/*,.txt,.md,.json,.csv,.py,.js,.ts,.log,.pdf,.zip"><button class="icon-btn wb-attach-btn" id="wb-attach-btn" type="button" title="添加图片或附件（也支持直接粘贴截图 Ctrl+V）">📎</button><label class="sr-only" for="direct-text">给${esc(agent.name)}的指令</label><textarea id="direct-text" maxlength="12000" rows="2" placeholder="直接告诉 ${esc(agent.name)} 做什么…（可 Ctrl+V 粘贴截图，支持 Markdown 与 LaTeX）"></textarea><button class="btn primary wb-send-btn" id="direct-send" type="submit">发送${icon("arrow")}</button></form>
+   <div class="direct-recovery" id="direct-recovery" hidden></div>
+   <form id="direct-form" class="wb-input-shell"><input type="file" id="wb-file-input" hidden multiple accept="image/*,.txt,.md,.json,.csv,.py,.js,.ts,.log,.pdf,.zip"><button class="icon-btn wb-attach-btn" id="wb-attach-btn" type="button" title="添加图片或附件（也支持直接粘贴截图 Ctrl+V）· ${DIRECT_ATT_LIMIT_TEXT}" aria-label="添加附件（${DIRECT_ATT_LIMIT_TEXT}）">📎</button><label class="sr-only" for="direct-text">给${esc(agent.name)}的指令</label><textarea id="direct-text" maxlength="12000" rows="2" placeholder="直接告诉 ${esc(agent.name)} 做什么…（可 Ctrl+V 粘贴截图，支持 Markdown 与 LaTeX）"></textarea><button class="btn primary wb-send-btn" id="direct-send" type="submit">发送${icon("arrow")}</button></form>
   </div>`;
   directBindResizer(wb);
   $("#wb-close").onclick=closeAgentChat;
@@ -4812,6 +4962,7 @@ async function openAgentChat(agentOrId,opts={}) {
   textBox.onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(!$("#direct-send").disabled)$("#direct-form").requestSubmit();}};
   $("#direct-form").onsubmit=e=>{e.preventDefault();directSend(cid).then(()=>directAutoGrowTextarea($("#direct-text"))).catch(error=>{if($("#direct-error"))$("#direct-error").textContent=error.message;});};
   $("#direct-refresh").onclick=guard(()=>directPoll(generation,cid));
+  directBindLog(cid);
   directView.tickTimer=setInterval(()=>{
    if(!directView.busySince)return;
    const sec=(Date.now()-directView.busySince)/1000;
@@ -4836,7 +4987,7 @@ async function openAgentChat(agentOrId,opts={}) {
   $("#wb-retry").onclick=guard(()=>openAgentChat(agent,opts));
  }
 }
-function directReset() { directStop(); directView.drawerOpen=false;directView.agent=null;directView.selected=null;directView.currentThread=null;directView.busySince=null;directView.drafts.clear();directView.stagedFiles.clear();directView.threads=[];directView.agents=[];directView.submitting=false;directView.lastMapStepCount=0;directView.lastMapTaskState=""; }
+function directReset() { directStop(); if(typeof document!=="undefined")document.body?.classList.remove("workbench-open","wb-dragging"); directView.opener=null;directView.unconfirmed=null;directView.sendingStaged=null;directView.canceling=null; directView.drawerOpen=false;directView.agent=null;directView.selected=null;directView.currentThread=null;directView.busySince=null;directView.drafts.clear();directView.stagedFiles.clear();directView.threads=[];directView.agents=[];directView.submitting=false;directView.lastMapStepCount=0;directView.lastMapTaskState=""; }
 function directList() {
  const list=$("#direct-thread-list");if(!list)return;
  const markup=directView.threads.length?directView.threads.map(t=>{
@@ -4857,47 +5008,120 @@ async function directOpen(initial) {
  const thread=initial||await api("/api/chat/conversations/"+encodeURIComponent(id));if(generation!==directView.generation||!directActive())return;
  const agent=directView.agents.find(a=>a.id===thread.agent_id);if(agent)return openAgentChat(agent,{conversationId:id});
 }
+function directNearBottom(log) { return log.scrollHeight-log.scrollTop-log.clientHeight<80; }
+function directScrollToEnd(log) { log.scrollTop=log.scrollHeight;const btn=$("#direct-new-msgs");if(btn)btn.hidden=true; }
+function directBindLog(cid) {
+ const log=$("#direct-messages");if(!log||log._directBound)return;log._directBound=true;
+ const newBtn=$("#direct-new-msgs");
+ if(newBtn)newBtn.onclick=()=>{directScrollToEnd(log);log.focus({preventScroll:true});};
+ log.addEventListener("scroll",()=>{if(newBtn&&!newBtn.hidden&&directNearBottom(log))newBtn.hidden=true;},{passive:true});
+ // One delegated handler survives incremental rendering (no per-render rebinding).
+ log.addEventListener("click",guard(async e=>{
+  const el=e.target?.closest?.("[data-copy-msg],[data-copy-code],[data-preset],#direct-cancel,[data-retry-msg],[data-query-status]");
+  if(!el||!log.contains(el))return;
+  const thread=directView.currentThread;
+  if(el.dataset.copyMsg!==undefined){const m=(thread?.messages||[]).find(x=>x.id===el.dataset.copyMsg);if(m)copy(m.text);return;}
+  if(el.dataset.copyCode!==undefined){try{copy(decodeURIComponent(el.dataset.copyCode||""));const prev=el.textContent;el.textContent="已复制 ✓";setTimeout(()=>{el.textContent=prev;},1400);}catch{}return;}
+  if(el.dataset.preset!==undefined){const box=$("#direct-text");if(box){box.value=el.dataset.preset;directView.drafts.set(cid,box.value);directAutoGrowTextarea(box);box.focus();}return;}
+  if(el.dataset.queryStatus!==undefined){await directQueryStatus(cid,el);return;}
+  if(el.dataset.retryMsg!==undefined){await directRetryFailed(cid,el.dataset.retryMsg,el);return;}
+  if(el.id==="direct-cancel"&&thread){
+   directView.canceling=thread.id;el.disabled=true;el.textContent="取消中…";
+   try{await api("/api/chat/conversations/"+encodeURIComponent(thread.id)+"/cancel","POST",{});}
+   catch(err){directView.canceling=null;if($("#direct-error"))$("#direct-error").textContent=err.message;el.disabled=false;el.textContent="取消执行";}
+  }
+ }));
+}
+function directRenderLog(log,thread,messages,busy) {
+ // Keyed incremental rendering: finished messages are rendered once (by id) and only replaced when
+ // their markup changes; the live progress card is patched in place. This keeps text selection,
+ // open <details>, loaded images and scroll position intact while progress streams in.
+ const nearBottom=directNearBottom(log);
+ const firstPaint=log._directThread!==thread.id;
+ let added=false;
+ if(!messages.length){
+  if(log._directMode!=="empty"||firstPaint){
+   const agentTitle=directView.agent?.name||"智能体";
+   const presets=["请先汇报当前工作目录和运行环境状态","检查最近一次改动并运行单元测试汇报结果","梳理这个项目当前的架构和待优化项"];
+   log.innerHTML=`<div class="direct-empty"><div class="direct-empty-icon">${icon("spark")}</div><h3>直接和 ${esc(agentTitle)} 对话办事</h3><p>直接描述目标即可，支持 Ctrl+V 粘贴截图、拖拽文件、完整 Markdown 代码块与 LaTeX 公式展示，左边缘可自由拖拽放大窗口。</p><div class="direct-presets">${presets.map(p=>`<button class="btn ghost direct-preset-btn" type="button" data-preset="${esc(p)}">${esc(p)}</button>`).join("")}</div></div>`;
+   log._directMode="empty";log._directThread=thread.id;log._directKeys=new Map();
+  }
+  return;
+ }
+ if(log._directMode!=="thread"||firstPaint){
+  log.innerHTML='<div class="direct-msg-list"></div><div class="direct-live-slot"></div><div class="direct-trace-slot"></div>';
+  log._directMode="thread";log._directThread=thread.id;log._directKeys=new Map();
+ }
+ const list=$(".direct-msg-list",log),keys=log._directKeys,seen=new Set();
+ let prev=null;
+ messages.forEach((m,idx)=>{
+  const key=m.id||m.idempotency_key||`idx-${idx}`;
+  seen.add(key);
+  const html=directMessageHtml(m,thread,busy);
+  let entry=keys.get(key);
+  if(!entry){
+   const el=directFragment(html).firstElementChild;
+   entry={el,html};keys.set(key,entry);added=true;
+  }else if(entry.html!==html){
+   const el=directFragment(html).firstElementChild;
+   entry.el.replaceWith(el);entry.el=el;entry.html=html;
+  }
+  const expected=prev?prev.nextElementSibling:list.firstElementChild;
+  if(expected!==entry.el){if(prev)prev.after(entry.el);else list.prepend(entry.el);}
+  prev=entry.el;
+ });
+ for(const [key,entry] of keys)if(!seen.has(key)){entry.el.remove();keys.delete(key);}
+ const liveAppeared=directPatchLive($(".direct-live-slot",log),directLiveCard(thread,busy));
+ const traceSlot=$(".direct-trace-slot",log),traceHtml=directTraceBlock(thread);
+ if(traceSlot._html!==traceHtml){
+  const wasOpen=Boolean($("details",traceSlot)?.open);
+  traceSlot._html=traceHtml;traceSlot.innerHTML=traceHtml;
+  const det=$("details",traceSlot);if(det&&wasOpen)det.open=true;
+  if(traceHtml)added=true;
+ }
+ if(firstPaint||(nearBottom&&(added||liveAppeared))){directScrollToEnd(log);return;}
+ if(nearBottom){log.scrollTop=log.scrollHeight;return;}
+ if(added||liveAppeared){const btn=$("#direct-new-msgs");if(btn)btn.hidden=false;}
+}
+function directRenderRecovery(thread,unresolved) {
+ const box=$("#direct-recovery");if(!box)return;
+ const pending=directPending(thread.id);
+ const stale=pending&&(!pending.at||Date.now()-pending.at>10000);
+ const payload=directView.unconfirmed?.id===thread.id?directView.unconfirmed:null;
+ const show=Boolean(unresolved&&!directView.submitting&&(payload||stale));
+ const html=show?`<span>发送结果尚未确认，请勿直接再发一条。</span><button class="btn ghost small" type="button" id="direct-recovery-query">查询状态</button>${payload?`<button class="btn ghost small" type="button" id="direct-recovery-resend" title="使用同一请求编号重发；若服务器已收到原消息，不会重复执行">重新发送</button>`:""}`:"";
+ if(box._html===html)return;
+ box._html=html;box.innerHTML=html;box.hidden=!show;
+ if(!show)return;
+ $("#direct-recovery-query",box).onclick=guard(e=>directQueryStatus(thread.id,e.currentTarget));
+ const resend=$("#direct-recovery-resend",box);
+ if(resend)resend.onclick=guard(async()=>{const u=directView.unconfirmed;if(!u||u.id!==thread.id)return;resend.disabled=true;await directSubmit(u.id,u.body,{fromComposer:u.fromComposer,retry:true});});
+}
 function directDraw(thread) {
  if(thread.id!==directView.selected||!$("#direct-messages"))return;
  directView.currentThread=thread;
  const pending=directPending(thread.id),messages=(thread.messages||[]).filter(m=>!directControlMessage(m)),queued=thread.queued_messages||[];
- if(pending&&(messages.some(m=>m.idempotency_key===pending.key)||queued.some(m=>m.idempotency_key===pending.key)))saveDirectPending(thread.id,null);
+ if(pending&&(messages.some(m=>m.idempotency_key===pending.key)||queued.some(m=>m.idempotency_key===pending.key))){
+  saveDirectPending(thread.id,null);
+  if(directView.unconfirmed?.key===pending.key){
+   const u=directView.unconfirmed;directView.unconfirmed=null;
+   if(u.fromComposer)directClearComposer(thread.id,u.body.text);
+   if($("#direct-error"))$("#direct-error").textContent="";
+  }
+ }
  const unresolved=directPending(thread.id),busy=directBusy(thread)||!!unresolved||directView.submitting;
  if(busy&&!directView.busySince)directView.busySince=Date.now()-((thread.progress?.elapsed_s||0)*1000);
- else if(!busy)directView.busySince=null;
+ else if(!busy){directView.busySince=null;directView.canceling=null;}
  const modeBadge=$("#direct-mode-badge");
  if(modeBadge){
   const parts=[];
   if(thread.continuation_mode==="native_session")parts.push('<span class="direct-pill direct-pill-good">原生会话复用</span>');
   if(thread.session_stats&&typeof thread.session_stats.cache_hit_pct==="number")parts.push(`<span class="direct-pill">累计缓存命中 ${thread.session_stats.cache_hit_pct}%</span>`);
-  modeBadge.innerHTML=parts.join(" ");
+  const badgeHtml=parts.join(" ");
+  if(modeBadge.innerHTML!==badgeHtml)modeBadge.innerHTML=badgeHtml;
  }
- const log=$("#direct-messages"),nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<80;
- const presets=["请先汇报当前工作目录和运行环境状态","检查最近一次改动并运行单元测试汇报结果","梳理这个项目当前的架构和待优化项"];
- const agentTitle=directView.agent?.name||"智能体";
- const msgHtml=messages.length?messages.map((m,idx)=>{
-  const isUser=m.role==="user",isAgent=m.role==="assistant";
-  const who=isUser?"你":isAgent?esc(agentTitle):"系统提示";
-  const timeStr=m.created_at?directUpdatedAt(m.created_at):"";
-  const stateLabel=m.state?(m.state==="completed"&&!isAgent?(isUser?"已发送":"已结束"):m.state==="completed"?"":directState(m.state)):"";
-  const attHtml=directRenderAttachments(m);
-  return `<article class="direct-message ${isUser?"from-user":isAgent?"from-agent":"from-system"}"><div class="direct-message-label"><span class="direct-role-chip"><i class="direct-role-dot"></i><b>${who}</b>${timeStr?`<time>${esc(timeStr)}</time>`:""}</span>${isAgent?`<button class="direct-copy-btn" type="button" data-copy-msg="${idx}" title="复制整条回复">${icon("copy")}复制</button>`:""}</div><div class="direct-message-text md-body">${directFormatRich(m.text)}${attHtml}</div>${stateLabel?`<small>${esc(stateLabel)}</small>`:""}</article>`;
- }).join("")+directLiveCard(thread,busy)+directTraceBlock(thread):`<div class="direct-empty"><div class="direct-empty-icon">${icon("spark")}</div><h3>直接和 ${esc(agentTitle)} 对话办事</h3><p>直接描述目标即可，支持 Ctrl+V 粘贴截图、拖拽文件、完整 Markdown 代码块与 LaTeX 公式展示，左边缘可自由拖拽放大窗口。</p><div class="direct-presets">${presets.map(p=>`<button class="btn ghost direct-preset-btn" type="button" data-preset="${esc(p)}">${esc(p)}</button>`).join("")}</div></div>`;
- if(log._directHtml!==msgHtml){
-  log._directHtml=msgHtml;log.innerHTML=msgHtml;
-  on("[data-copy-msg]","click",el=>{const m=messages[Number(el.dataset.copyMsg)];if(m)copy(m.text);},log);
-  on("[data-copy-code]","click",el=>{try{copy(decodeURIComponent(el.dataset.copyCode||""));const prev=el.textContent;el.textContent="已复制 ✓";setTimeout(()=>{el.textContent=prev;},1400);}catch{}},log);
-  on("[data-preset]","click",el=>{const box=$("#direct-text");if(box){box.value=el.dataset.preset;directView.drafts.set(thread.id,box.value);directAutoGrowTextarea(box);box.focus();}},log);
-  const cancelBtn=$("#direct-cancel",log);
-  if(cancelBtn)cancelBtn.onclick=guard(async()=>{
-   cancelBtn.disabled=true;cancelBtn.textContent="取消中…";
-   try{await api("/api/chat/conversations/"+encodeURIComponent(thread.id)+"/cancel","POST",{});}
-   catch(err){if($("#direct-error"))$("#direct-error").textContent=err.message;cancelBtn.disabled=false;cancelBtn.textContent="取消执行";}
-  });
-  const feedEl=$("#direct-live-feed",log);
-  if(feedEl)feedEl.scrollTop=feedEl.scrollHeight;
-  if(nearBottom)log.scrollTop=log.scrollHeight;
- }
+ directRenderLog($("#direct-messages"),thread,messages,busy);
+ directRenderRecovery(thread,unresolved);
  if(directView.agent?.id)directSyncMapFlow(directView.agent.id,thread,busy,false);
  const queueBar=$("#direct-queue-bar");
  if(queueBar){
@@ -4916,7 +5140,7 @@ function directDraw(thread) {
  sendBtn.disabled=(busy&&!canQueueNow)||directView.submitting||!!unresolved;
  sendBtn.innerHTML=canQueueNow?`加入队列${icon("arrow")}`:`发送${icon("arrow")}`;
  const updated=directUpdatedAt(thread.progress?.updated_at||thread.updated_at);
- const streamLabel=busy?(directView.es?" · 实时流已连接":" · 自动更新中"):"";
+ const streamLabel=busy?(directView.es?" · 实时流已连接":directView.esRetryTimer?" · 实时流重连中，暂以轮询更新":" · 自动更新中"):"";
  $("#direct-status").textContent=unresolved?"正在确认发送结果，会自动更新，请勿重复发送。":directThreadState(thread)+streamLabel+(updated?` · 更新于 ${updated}`:"");
  const row=directView.threads.find(t=>t.id===thread.id);if(row){row.state=thread.state;row.progress=thread.progress;row.response_available=thread.response_available;row.queued_count=queued.length;row.session_active=Boolean(thread.session_active);directList();}
 }
@@ -4929,6 +5153,22 @@ async function directPoll(generation,id) {
  catch(error){if(generation!==directView.generation||!directActive())return;const field=$("#direct-error");if(field){field.textContent="暂时无法更新，连接恢复后会自动继续。请勿重复发送。";field._directPollingError=true;}thread={state:"unknown"};delay=4000;}
  finally{if(directView.polling===polling)directView.polling=null;if(generation===directView.generation&&directActive()&&directView.selected===id){if(button)button.disabled=false;if(thread)directSchedule(thread,generation,id,delay);}}
 }
+function directClearComposer(id,sentText) {
+ const box=directView.selected===id?$("#direct-text"):null;
+ if(sentText!==undefined&&box&&box.value.trim()!==String(sentText||"").trim())return;
+ directView.drafts.set(id,"");
+ directView.stagedFiles.set(id,[]);
+ directRenderStagedBar(id);
+ if(box){box.value="";directAutoGrowTextarea(box);}
+}
+function directApplyModelPref(body) {
+ if(directView.modelPref){
+  if(directView.modelPref.profile)body.profile=directView.modelPref.profile;
+  if(directView.modelPref.model)body.model=directView.modelPref.model;
+  if(directView.modelPref.effort)body.reasoning_effort=directView.modelPref.effort;
+ }
+ return body;
+}
 async function directSend(id) {
  const box=$("#direct-text");if(!box||directView.submitting||directPending(id)||$("#direct-send").disabled)return;
  const text=box.value.trim();
@@ -4936,39 +5176,99 @@ async function directSend(id) {
  if(!text&&!staged.length)return;
  const key=crypto.randomUUID();
  const queueMode=Boolean(directView.currentThread&&directQueueable(directView.currentThread));
- saveDirectPending(id,{key});directView.submitting=true;$("#direct-send").disabled=true;$("#direct-status").textContent=queueMode?"正在加入队列…":"正在建立通道并发送指令…";$("#direct-error").textContent="";
+ const body=queueMode?{text,idempotency_key:key,queue:true}:{text,idempotency_key:key};
+ if(staged.length){
+  body.attachments=staged.map(a=>({name:a.name,media_type:a.media_type,data_base64:a.data_base64}));
+ }
+ directApplyModelPref(body);
+ await directSubmit(id,body,{fromComposer:true});
+}
+async function directSubmit(id,body,opts={}) {
+ // Shared by new sends and recovery. A recovery resend reuses the same idempotency_key and an
+ // identical payload, so the server replays the original message instead of executing twice.
+ if(directView.submitting)return;
+ const key=body.idempotency_key,queueMode=Boolean(body.queue);
+ saveDirectPending(id,{key,at:Date.now()});directView.submitting=true;
+ if($("#direct-send"))$("#direct-send").disabled=true;
+ if($("#direct-status"))$("#direct-status").textContent=queueMode?"正在加入队列…":(body.attachments?.length?`正在上传 ${body.attachments.length} 个附件并发送指令…`:"正在建立通道并发送指令…");
+ if($("#direct-error"))$("#direct-error").textContent="";
+ const recovery=$("#direct-recovery");if(recovery){recovery.hidden=true;recovery._html="";recovery.innerHTML="";}
+ const stagedInFlight=Boolean(opts.fromComposer&&body.attachments?.length);
+ if(stagedInFlight){directView.sendingStaged=id;directRenderStagedBar(id);}
  if(!queueMode){
   directView.busySince=Date.now();
   if(directView.agent?.id)directSyncMapFlow(directView.agent.id,directView.currentThread,true,true);
  }
  try{
-  const body=queueMode?{text,idempotency_key:key,queue:true}:{text,idempotency_key:key};
-  if(staged.length){
-   body.attachments=staged.map(a=>({name:a.name,media_type:a.media_type,data_base64:a.data_base64}));
-  }
-  if(directView.modelPref){
-   if(directView.modelPref.profile)body.profile=directView.modelPref.profile;
-   if(directView.modelPref.model)body.model=directView.modelPref.model;
-   if(directView.modelPref.effort)body.reasoning_effort=directView.modelPref.effort;
-  }
   await api("/api/chat/conversations/"+encodeURIComponent(id)+"/messages","POST",body);
-  directView.drafts.set(id,"");
-  directView.stagedFiles.set(id,[]);
-  directRenderStagedBar(id);
-  if(directView.selected===id&&$("#direct-text"))$("#direct-text").value="";
+  if(directView.unconfirmed?.key===key)directView.unconfirmed=null;
+  if(stagedInFlight)directView.sendingStaged=null;
+  if(opts.fromComposer)directClearComposer(id,opts.retry?body.text:undefined);
  }
- catch(error){if([400,401,403,404,413,422].includes(error.status)){saveDirectPending(id,null);if($("#direct-error"))$("#direct-error").textContent=error.message;}else if($("#direct-error"))$("#direct-error").textContent="发送结果尚未确认。请查询原请求状态，不要重复发送。";}
+ catch(error){
+  if([400,401,403,404,409,413,422].includes(error.status)){
+   saveDirectPending(id,null);
+   if(directView.unconfirmed?.key===key)directView.unconfirmed=null;
+   const limitHint=body.attachments?.length&&(error.status===413||/附件|文件|大小|bytes|MB/i.test(error.message||""))?`（${DIRECT_ATT_LIMIT_TEXT}）`:"";
+   if($("#direct-error"))$("#direct-error").textContent=(error.message||"发送失败")+limitHint;
+  }else{
+   directView.unconfirmed={id,key,body,fromComposer:Boolean(opts.fromComposer)};
+   if($("#direct-error"))$("#direct-error").textContent="发送结果尚未确认。可点击「查询状态」核对，或「重新发送」（使用同一请求编号，不会重复执行）。";
+  }
+ }
  finally{
   directView.submitting=false;
+  if(stagedInFlight&&directView.sendingStaged===id){directView.sendingStaged=null;directRenderStagedBar(id);}
   if(directView.selected===id&&directActive()){
    if(!directView.es)directConnectStream(directView.generation,id);
    await directPoll(directView.generation,id);
   }
  }
 }
+async function directQueryStatus(id,button) {
+ if(!directActive()||directView.selected!==id)return;
+ if(button){button.disabled=true;button.textContent="查询中…";}
+ try{
+  const thread=await api("/api/chat/conversations/"+encodeURIComponent(id));
+  if(directView.selected!==id)return;
+  directDraw(thread);
+  const pending=directPending(id);
+  toast(pending?`当前状态：${directThreadState(thread)}。服务器尚未记录这条消息，可使用「重新发送」安全重试。`:`当前状态：${directThreadState(thread)}`,"ok");
+  if(directNeedsWatch(thread,id)&&!directView.es)directConnectStream(directView.generation,id);
+ }finally{
+  if(button&&button.isConnected){button.disabled=false;button.textContent="查询状态";}
+ }
+}
+async function directRetryFailed(id,messageId,button) {
+ const thread=directView.currentThread;
+ const m=(thread?.messages||[]).find(x=>x.id===messageId);
+ if(!m||directView.submitting)return;
+ if(thread&&directBusy(thread))return toast("当前仍有消息在处理中，请稍后再重新发送。","bad");
+ if(button){button.disabled=true;button.textContent="重新发送中…";}
+ try{
+  // The server replays a failed message for its original idempotency_key without dispatching it
+  // again, so a retry of a recorded failure is a new request with a fresh key.
+  const body={text:m.text,idempotency_key:crypto.randomUUID()};
+  const atts=(m.metadata?.attachments||[]).filter(a=>a&&typeof a.url==="string"&&a.url.startsWith("/api/chat/"));
+  if(atts.length){
+   body.attachments=[];
+   for(const a of atts){
+    const res=await fetch(a.url,{credentials:"same-origin"});
+    if(!res.ok)throw new Error(`原附件「${a.name||"附件"}」读取失败，请重新添加后发送（${DIRECT_ATT_LIMIT_TEXT}）`);
+    const blob=await res.blob();
+    const item=await directReadFileAsAttachment(new File([blob],a.name||"attachment.bin",{type:a.media_type||blob.type||"application/octet-stream"}));
+    body.attachments.push({name:item.name,media_type:item.media_type,data_base64:item.data_base64});
+   }
+  }
+  directApplyModelPref(body);
+  await directSubmit(id,body,{});
+ }finally{
+  if(button&&button.isConnected){button.disabled=false;button.textContent="重新发送";}
+ }
+}
 
 async function renderAccessTokens() {
- directStop();const generation=directView.generation;const [result,agents]=await Promise.all([api("/api/access-tokens"),api("/api/chat/agents")]);if(route!=="api-access"||generation!==directView.generation)return;
+ if(!directView.drawerOpen)directStop();const generation=directView.generation;const [result,agents]=await Promise.all([api("/api/access-tokens"),api("/api/chat/agents")]);if(route!=="api-access"||generation!==directView.generation)return;
  shell();$("#content").innerHTML=pageHead("API access","API 访问","为你的程序创建受限令牌，调用获授权的智能体。",'<button class="btn primary" id="token-new">创建令牌</button>')+`<section class="panel token-panel"><h2>访问令牌</h2><p class="hint">只开放所需智能体和权限。令牌到期或撤销后无法继续使用。</p><div class="token-list">${(result.tokens||[]).length?(result.tokens||[]).map(t=>`<article class="token-row"><div><h3>${esc(t.name)}</h3><code>${esc(t.prefix||"令牌")}${t.prefix?"…":""}</code><p>${esc((t.scopes||[]).map(s=>s==="chat:write"?"发送消息":"读取对话").join(" · "))}</p></div><div><span>${t.revoked?"已撤销":t.expired?"已过期":"有效"}</span><p>到期：${esc(tokenDate(t.expires_at))}</p><small>最近使用：${esc(t.last_used_at?tokenDate(t.last_used_at):"尚未使用")}</small></div><button class="btn ghost" data-revoke-token="${esc(t.id)}" ${t.revoked?"disabled":""}>撤销</button></article>`).join(""):'<div class="direct-empty"><h3>尚无令牌</h3><p>创建一个令牌，让你的程序接入 ANet。</p></div>'}</div></section><section class="panel token-panel"><h2>开始调用</h2><p class="hint">使用 HTTPS，通过 Authorization: Bearer 请求头传递令牌。不要把令牌放在网址里。</p><pre class="token-example">GET /api/v1/agents\nGET /api/v1/conversations\nPOST /api/v1/conversations\nGET /api/v1/conversations/{id}\nPOST /api/v1/conversations/{id}/messages</pre><p class="hint">继续对话时使用同一个会话编号。每条新消息使用唯一的 idempotency_key，查询状态时无需重发消息。</p></section>`;
  $("#token-new").onclick=()=>tokenCreate(agents.agents||[]);
  on("[data-revoke-token]","click",el=>{const id=el.dataset.revokeToken;openDialog({title:"撤销这个令牌？",sub:"使用该令牌的程序将无法继续访问 ANet。已有对话记录会保留。",body:'<p class="form-error" id="token-revoke-error" role="alert"></p><div class="form-actions"><button class="btn ghost" id="token-revoke-back">返回</button><button class="btn primary" id="token-revoke-confirm">确认撤销</button></div>'});$("#token-revoke-back").onclick=()=>modal.close();$("#token-revoke-confirm").onclick=async()=>{const b=$("#token-revoke-confirm");b.disabled=true;try{await api("/api/access-tokens/"+encodeURIComponent(id),"DELETE");modal.close();await renderAccessTokens();}catch(error){$("#token-revoke-error").textContent=error.message;b.disabled=false;}};});
@@ -5054,7 +5354,7 @@ async function load(fetchFirst = true) {
     const epoch = ++pageEpoch,
         current = route;
     clearTimeout(assistantTimer);
-    if (fetchFirst) closeAgentChat();
+    // The chat drawer stays open across route navigation; shell() re-attaches it to the new frame.
     if (current === "api-access") { await renderAccessTokens(); return; }
     if (current === "guide") {
         renderGuide();
