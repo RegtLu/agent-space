@@ -32,7 +32,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(machine.getvalue()), result)
 
     def test_nested_failure_sets_nonzero(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, 'execute', return_value={'state': 'error', 'message': 'failed'}):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, 'context', return_value={}), patch.object(cli, 'execute', return_value={'state': 'error', 'message': 'failed'}):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(['--data-dir', tmp, '--json', 'status']), 1)
 
@@ -47,7 +47,7 @@ class CliTests(unittest.TestCase):
 
     def test_configure_needs_harness(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(cli.main(['--data-dir', tmp, 'agents', 'connect']), 1)
+            self.assertEqual(cli.main(['--data-dir', tmp, 'agents', 'connect']), cli.EXIT_USAGE)
 
     def test_preserve_existing_binary(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -3,9 +3,13 @@ import json
 import sys
 from pathlib import Path
 from . import execute
+try:
+    from anet_setup.i18n import ZhArgumentParser
+except ImportError:
+    ZhArgumentParser=argparse.ArgumentParser
 
-parser=argparse.ArgumentParser(description='ANet account configuration (JSON stdin)')
-parser.add_argument('--runtime',required=True)
+parser=ZhArgumentParser(description='ANet 账户配置（从标准输入读取 JSON 请求）')
+parser.add_argument('--runtime',required=True,help='运行配置文件路径')
 args=parser.parse_args()
 try:
     raw=sys.stdin.buffer.readline(262145)
