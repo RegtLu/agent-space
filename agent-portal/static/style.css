@@ -4105,3 +4105,29 @@ body.wb-dragging{user-select:none;cursor:col-resize!important}
 .direct-att-file{display:inline-flex;align-items:center;gap:8px;padding:6px 11px;border-radius:9px;border:1px solid rgba(100,116,139,.42);background:rgba(15,23,42,.8);color:#e2e8f0;text-decoration:none;font-size:12px;transition:all .15s}
 .direct-att-file:hover{border-color:#38e8c6;background:rgba(56,232,198,.1);color:#fff}
 .direct-att-file small{color:#94a3b8;font-size:11px}
+
+/* Workbench: incremental log, recovery actions, keyboard resizing and visible focus */
+.wb-log-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.wb-log-wrap>.direct-messages{flex:1;min-height:0}
+.direct-new-msgs{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);z-index:3;padding:6px 14px;border-radius:999px;border:1px solid rgba(56,232,198,.55);background:rgba(10,14,22,.94);color:#e2e8f0;font:inherit;font-size:12px;cursor:pointer;box-shadow:0 8px 22px rgba(0,0,0,.45)}
+.direct-new-msgs:hover{background:rgba(56,232,198,.16);color:#fff}
+.direct-new-msgs[hidden]{display:none}
+.direct-live-cancel:empty{display:none}
+.direct-msg-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.from-user .direct-msg-actions{justify-content:flex-end}
+.direct-msg-action{padding:4px 10px!important;font-size:11.5px!important}
+.direct-message.is-failed .direct-message-text{border-color:rgba(248,113,113,.45)}
+.direct-recovery{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px;font-size:12px;color:#fcd34d}
+.direct-recovery[hidden]{display:none}
+.direct-recovery .btn{padding:4px 10px;font-size:11.5px}
+.direct-staged-total{align-self:center;font-size:10.5px;color:var(--text-2)}
+.direct-staged-chip.is-sending{opacity:.7;border-style:dashed}
+.direct-staged-chip.is-sending small{color:#7dd3fc}
+.direct-staged-chip button:disabled{cursor:not-allowed;opacity:.4}
+.wb-resizer:focus-visible{outline:none}
+.wb-resizer:focus-visible i{height:68px;background:var(--signal);box-shadow:0 0 0 2px var(--signal)}
+.wb-select-chip select:focus-visible,.wb-thread-bar select:focus-visible,.wb-effort-pill:focus-visible,.direct-new-msgs:focus-visible,.direct-msg-action:focus-visible,.direct-copy-btn:focus-visible,.wb-attach-btn:focus-visible,.direct-staged-chip button:focus-visible,.direct-recovery .btn:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.direct-composer textarea:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.wb-input-shell textarea:focus-visible{outline:none}
+.wb-input-shell:has(textarea:focus-visible){border-color:var(--signal);box-shadow:0 0 0 2px var(--signal)}
+.wb-messages:focus-visible{outline:2px solid var(--signal);outline-offset:-2px}
