@@ -216,6 +216,11 @@ def execute(request, context, *, opener_factory=None):
                 if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{1,39}', req_prof):
                     raise NetworkError('request_invalid')
                 payload['profile'] = req_prof
+            req_ws = request.get('workspace')
+            if isinstance(req_ws, str) and req_ws:
+                if not re.fullmatch(r'[A-Za-z0-9._:-]{1,48}', req_ws):
+                    raise NetworkError('request_invalid')
+                payload['workspace'] = req_ws
             res = call('POST', f'/api/chat/conversations/{cid}/messages', payload, 60 if attachments else 30)
             thread = call('GET', '/api/chat/conversations/' + cid)
             return {'schema': SCHEMA, 'state': 'ready', 'ok': True, 'result': res, 'thread': thread}

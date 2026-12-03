@@ -3,9 +3,91 @@
 All payload bytes have an embedded manifest. Only fresh, installer-owned nodes
 may be initialized. No peer allow/trust, provider, payment, auth or send action.
 """
-import argparse,hashlib,json,os,pathlib,re,shutil,stat,subprocess,sys,time,uuid
+import argparse,hashlib,json,os,pathlib,re,shutil,stat,subprocess,sys,time,traceback,uuid
 P=pathlib.Path
 OWNER='anet-desktop-installer/1'
+# Local, append-only install log: <data>/logs/install-<UTC>-<pid>.log. It records phases,
+# timings, paths and error tracebacks only; never credentials, tokens or task content.
+# Lines are buffered until the early preflight passes, so a rejected run writes nothing into the
+# installer-owned data root; if it fails before that point the buffer goes to the temp folder.
+LOGFILE=None;BUFFER=[]
+def log(*parts):
+ line=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime())+' '+' '.join(str(x) for x in parts)+'\n'
+ if LOGFILE is None:BUFFER.append(line);return
+ try:
+  with open(LOGFILE,'a',encoding='utf-8') as f:f.write(line)
+ except OSError:pass
+def _flush(path):
+ global LOGFILE
+ try:
+  P(path).parent.mkdir(parents=True,exist_ok=True)
+  with open(path,'a',encoding='utf-8') as f:f.write(''.join(BUFFER))
+  LOGFILE=P(path);BUFFER.clear()
+ except OSError:LOGFILE=None
+ return LOGFILE
+def stamp():return 'install-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime())+'-'+str(os.getpid())+'.log'
+def commit_log(data,keep=10):
+ folder=P(data)/'logs'
+ try:
+  folder.mkdir(parents=True,exist_ok=True)
+  for old in sorted(folder.glob('install-*.log'))[:-(keep-1)]:
+   try:old.unlink()
+   except OSError:pass
+ except OSError:return None
+ return _flush(folder/stamp())
+def temp_log():
+ import tempfile
+ return _flush(P(tempfile.gettempdir())/('anet-'+stamp()))
+def bundled_executable(path):
+ """An agent runtime shipped in this install gets a default executable path; a slim install that
+ leaves it out gets none, so the client finds an installed copy or downloads the pinned one on demand."""
+ return {'executable':str(path)} if P(path).is_file() else {}
+def harnessroot_codex(data):
+ """Where a bundled Codex would be; may not exist (slim install). Callers already treat a missing file as an unset pin."""
+ found=sorted((P(data)/'runtimes').glob('harnesses-*/codex/codex.exe'))
+ return found[-1] if found else P(data)/'runtimes/harnesses-absent/codex/codex.exe'
+def anet_binary_present(node):
+ """Same places the client looks (see anet_setup/binary.py): the node's recorded binary, <node>/bin, ~/.anet-bin, ~/.local/bin, PATH."""
+ name='anet.exe';home=P.home()
+ try:
+  cfg=P(node)/'taskd/config.json'
+  if cfg.is_file():
+   recorded=(read(cfg).get('transport') or {}).get('binary')
+   if recorded and P(recorded).is_file():return str(recorded)
+ except (OSError,ValueError,AttributeError):pass
+ for candidate in (P(node)/'bin'/name,home/'.anet-bin'/name,home/'.local/bin'/name):
+  if candidate.is_file():return str(candidate)
+ return shutil.which(name)
+def ensure_node_binary(payload,m,node):
+ """A reused node (e.g. left behind by an earlier install that was later removed) may have no anet.exe.
+ Add the bundled, manifest-verified binary and its release files to <node>/bin only when no usable
+ binary exists anywhere. Identity, config and every other node file are never touched, and an existing
+ or maintenance-managed binary is never replaced."""
+ found=anet_binary_present(node)
+ if found:log('node binary: present at',found,'- bundled anet.exe not needed');return 'present'
+ if os.path.lexists(P(node)/'maintenance/state.json'):
+  log('node binary: MISSING, but <node>/maintenance/state.json exists. That state decides which binary is used, so the installer does not add one. Repair the maintenance state or reinstall ANet node.');return 'skipped_maintenance_state'
+ rows=[f for f in m['files'] if f['path'].startswith('node/bin/')]
+ if not any(f['path']=='node/bin/anet.exe' for f in rows):log('node binary: MISSING and the payload has no node/bin/anet.exe');return 'not_in_payload'
+ dest=plain(P(node)/'bin');dest.mkdir(parents=True,exist_ok=True)
+ # Release files first, anet.exe last: its presence then implies the set is complete. Stale release files
+ # of a removed binary are replaced so they match the binary being added.
+ for f in sorted(rows,key=lambda row:row['path']=='node/bin/anet.exe'):
+  target=within(dest/f['path'][len('node/bin/'):],dest);temp=target.parent/('.i-'+uuid.uuid4().hex[:12])
+  try:
+   shutil.copyfile(payload/f['path'],temp)
+   if temp.stat().st_size!=f['bytes'] or sha(temp)!=f['sha256']:raise ValueError('staged_copy_integrity_failed')
+   os.replace(temp,target)
+  finally:
+   if temp.exists():temp.unlink()
+ log('node binary: MISSING, restored bundled anet.exe and release files into',dest);return 'restored'
+def describe_node(node):
+ """Which node files exist; names only, so the log shows why a node was or was not usable."""
+ try:
+  names=sorted(x.name for x in P(node).iterdir())[:30] if P(node).is_dir() else None
+ except OSError:names='unreadable'
+ home=P.home()
+ return {'node':str(node),'exists':P(node).exists(),'top_level':names,'bin_anet_exe':(P(node)/'bin/anet.exe').is_file(),'home_anet_bin_exe':(home/'.anet-bin/anet.exe').is_file()}
 def sha(p):
  h=hashlib.sha256()
  with open(p,'rb') as f:
@@ -62,14 +144,14 @@ def process_matches(pid,exe):
   return observed in (want,os.path.normcase(str(P(want).with_name('pythonw.exe'))))
  finally:k.CloseHandle(handle)
 def validate_payload(payload):
- m=read(payload/'payload-manifest.json')
+ t0=time.time();m=read(payload/'payload-manifest.json');log('phase=validate_payload start files=%d bytes=%d'%(len(m.get('files',[])),sum(f.get('bytes',0) for f in m.get('files',[]))))
  if m['schema']!='anet-desktop-payload/1':raise ValueError('payload_schema')
  seen=set()
  for f in m['files']:
   name=f['path'];p=within(payload/name,payload)
   if name.casefold() in seen or ':' in name or '\\' in name or any(v in ('','.','..') or v.endswith((' ','.')) for v in name.split('/')) or not p.is_file() or p.stat().st_size!=f['bytes'] or sha(p)!=f['sha256']:raise ValueError('payload_hash_mismatch')
   seen.add(name.casefold())
- return m
+ log('phase=validate_payload ok seconds=%.1f'%(time.time()-t0));return m
 
 def group_digest(m,group):
  rows=[f for f in m['files'] if f['path'].startswith(group+'/')]
@@ -77,8 +159,9 @@ def group_digest(m,group):
  return hashlib.sha256(json.dumps(rows,sort_keys=True,separators=(',',':')).encode()).hexdigest()[:16]
 def copy_group(payload,m,group,destination,*,preserve=False,link=False):
  destination=plain(destination);prefix=group+'/'
- files=[f for f in m['files'] if f['path'].startswith(prefix)]
+ files=[f for f in m['files'] if f['path'].startswith(prefix)];t0=time.time()
  if not files:raise ValueError('empty_payload_group_'+group)
+ log('phase=copy group=%s start files=%d bytes=%d destination=%s'%(group,len(files),sum(f['bytes'] for f in files),destination))
  for f in files:
   target=within(destination/f['path'][len(prefix):],destination)
   if target.exists():
@@ -95,7 +178,7 @@ def copy_group(payload,m,group,destination,*,preserve=False,link=False):
     os.replace(temp,target)
    finally:
     if temp.exists():temp.unlink()
- return [{'path':f['path'][len(prefix):],'sha256':f['sha256'],'bytes':f['bytes']} for f in files]
+ log('phase=copy group=%s ok seconds=%.1f'%(group,time.time()-t0));return [{'path':f['path'][len(prefix):],'sha256':f['sha256'],'bytes':f['bytes']} for f in files]
 def verify_files(root,files):
  for f in files:
   p=within(root/f['path'],root)
@@ -241,6 +324,7 @@ def install(args,payload,m):
   if args.node_root and str(node)!=prior_node:raise ValueError('existing_node_change_refused')
   node=P(prior_node);reuse=prior['node_reused']
  preflight_managed_policy_upgrade(args,m,node,prior)
+ info=describe_node(node);log('phase=node release=%s action=%s reuse_existing_node=%s prior_release=%s'%(version,args.action,reuse,prior['release'] if prior else None),json.dumps(info,ensure_ascii=False))
  backend=plain(args.backend_root) if args.backend_root else data/('backends/owned-source-'+group_digest(m,'backend'))
  pythonroot=data/('runtimes/python-3.14.10-'+group_digest(m,'python'));harnessroot=data/('runtimes/harnesses-'+group_digest(m,'harness-runtime'))
  destination_path_preflight(m,{'frontend':versions/('.stage-'+'0'*32),'backend':backend,'python':pythonroot,'harness-runtime':harnessroot,**({} if reuse else {'node':node})})
@@ -292,10 +376,11 @@ def install(args,payload,m):
   except Exception:
    if app_backup:restore_managed(node,data,prior,app_backup,config_backup,ledger_backup,restart=args.start_services)
    raise
+ node_binary='bundled' if not reuse else ensure_node_binary(payload,m,node)
  runtime={'schema':'anet-desktop-runtime/1','python_exe':str(pythonroot/'python.exe'),'broker_python_exe':str(broker_python(node,pythonroot/'python.exe',reuse)),'node_root':str(node/'taskd'),'anet_root':str(node),'persistent_root':str(data),'backend_root':str(backend),'bootstrap_exe':str(setup),'harness_root':str(dest/'harnesses'),'harness_config_path':str(data/'harness-config.json'),'codex_exe':str(harnessroot/'codex/codex.exe'),'source_state_root':prior['runtime'].get('source_state_root',str(data/'source-state')) if prior else str(data/'source-state')}
  configpath=data/'harness-config.json'
  if not configpath.exists():
-  atomic(configpath,{'schema':'anet-harness-config/1','harnesses':{'codex':{'executable':str(harnessroot/'codex/codex.exe')},'claude_code':{'executable':str(pythonroot/'Lib/site-packages/claude_agent_sdk/_bundled/claude.exe')},'deepseek_harness':{'dsh_home':str(data/'harness-state/deepseek'),'provider':'deepseek-official','model':'deepseek-v4-flash'},'workbuddy':{'token_env':'ANET_WORKBUDDY_ACCESS_TOKEN'}}})
+  atomic(configpath,{'schema':'anet-harness-config/1','harnesses':{'codex':bundled_executable(harnessroot/'codex/codex.exe'),'claude_code':bundled_executable(pythonroot/'Lib/site-packages/claude_agent_sdk/_bundled/claude.exe'),'deepseek_harness':{'dsh_home':str(data/'harness-state/deepseek'),'provider':'deepseek-official','model':'deepseek-v4-flash'},'workbuddy':{'token_env':'ANET_WORKBUDDY_ACCESS_TOKEN'}}})
  atomic(dest/'install/runtime.json',runtime)
  receipt={'schema':OWNER,'release':version,'program_root':str(program),'data_root':str(data),'frontend_root':str(dest),'node_reused':reuse,'runtime':runtime,'frontend_files':front,'backend_files':backend_files,'python_files':python_files,'harness_files':harness_files,'node_files':node_files,'fixture':bool(args.fixture_root),'fixture_root':str(plain(args.fixture_root)) if args.fixture_root else None,'setup_sha256':sha(setup),'at':time.time(),'signature':{'installer_authenticode':'not_signed','python':'official ZIP SHA256','anet':'pinned binary SHA256'}}
  if prior and prior['release']!=version:atomic(data/'previous.json',prior)
@@ -311,18 +396,28 @@ def install(args,payload,m):
     except Exception:pass
    elif current.exists() and read(current).get('frontend_root')==str(dest):current.unlink()
    raise
+ if not args.fixture_root:
+  # Upgrading the application must also upgrade existing owned MCP command
+  # paths. Merely shipping a launcher leaves old direct console entries intact.
+  try:
+   entry="import sys,json;sys.path.insert(0,"+repr(str(dest/'harnesses'))+");from anet_setup.binary import resolved_context;from anet_harnesses.client_config import Client;print(json.dumps(Client(resolved_context("+repr(runtime)+")[0]).upgrade_quiet_connections()))"
+   result=execute([str(pythonroot/'python.exe'),'-B','-c',entry],timeout=45)
+   atomic(data/'quiet-mcp-upgrade.json',{'release':version,'result':json.loads(result)})
+  except Exception as error:
+   log('existing MCP entry migration needs review: '+type(error).__name__)
  if args.start_services:
   try:setup_fresh(args,receipt,payload,m)
   except Exception as e:
    # Network or account setup may need attention after code activation.
    # Preserve that fact rather than claim an automatic rollback took place.
+   log('node setup needs attention: %s: %s'%(type(e).__name__,e));log(traceback.format_exc())
    atomic(data/'setup-state.json',{'state':'needs_attention','reason':type(e).__name__+':'+str(e)[:120],'retry_policy':'check_existing_process_before_start'})
    if prior and prior['release']!=version:
     if not reuse:restore_managed(node,data,prior,app_backup,config_backup,ledger_backup,restart=True)
     atomic(current,prior)
     if not args.fixture_root:register_user(prior)
     return {'state':'rolled_back','release':prior['release'],'failed_release':version,'reason':'new_requester_startup_failed','node_state_preserved':True}
- return {'state':'installed','release':version,'existing_node_reused':reuse,'runtime':runtime,'node_setup':read(data/'setup-state.json') if (data/'setup-state.json').exists() else {'state':'not_requested'},'installer_authenticode':'not_signed'}
+ return {'state':'installed','release':version,'existing_node_reused':reuse,'node_binary':node_binary,'runtime':runtime,'node_setup':read(data/'setup-state.json') if (data/'setup-state.json').exists() else {'state':'not_requested'},'installer_authenticode':'not_signed'}
 def register_user(receipt):
  import winreg
  key=r'Software\Microsoft\Windows\CurrentVersion\Uninstall\ANetDesktop'
@@ -351,10 +446,78 @@ def release_migration_helpers(task):
  module=importlib.import_module('taskd.harness_sources')
  if plain(module.__file__)!=plain(app/'taskd/harness_sources.py'):raise ValueError('taskd_migration_import_origin_mismatch')
  return module
+def _taskd_fingerprint(cfg_obj,app_root):
+ h=hashlib.sha256()
+ h.update(json.dumps({k:cfg_obj.get(k) for k in ('executor','reviewer','work_dir','probes')},sort_keys=True).encode())
+ for p in sorted(P(app_root).rglob('*.py')):
+  if p.is_file():h.update(p.read_bytes())
+ return h.hexdigest()
+
+def sync_reused_node_app(args,r,payload,m):
+ data=P(r['data_root']);node=P(r['runtime'].get('anet_root',r['runtime']['node_root']));state=data/'setup-state.json'
+ task=node/'taskd';app=task/'app';cfgpath=task/'config.json'
+ if not app.is_dir() or not cfgpath.is_file():
+  atomic(state,{'state':'existing_node_preserved','service_mutated':False});return
+ app_rows=[f for f in m['files'] if f['path'].startswith('node/taskd/app/')]
+ if not app_rows:
+  atomic(state,{'state':'existing_node_preserved','service_mutated':False});return
+ cfg=read(cfgpath);before_cfg_sha=sha(cfgpath)
+ target_pkg_sha=(m.get('harness_release') or {}).get('package_sha256')
+ cur_policy=((cfg.get('requester') or {}).get('harness_sources') or {}).get('release_policy')
+ needs_policy=bool(isinstance(cur_policy,dict) and target_pkg_sha and cur_policy.get('package_sha256')!=target_pkg_sha)
+ changed_rows=[]
+ for f in app_rows:
+  rel=f['path'][len('node/taskd/app/'):];dest=within(app/rel,app)
+  if not dest.is_file() or dest.stat().st_size!=f['bytes'] or sha(dest)!=f['sha256']:changed_rows.append((f,rel,dest))
+ if not changed_rows and not needs_policy:
+  atomic(state,{'state':'existing_node_app_current','release':r['release'],'service_mutated':False});return
+ beat_path=task/'status.json'
+ if beat_path.is_file():
+  try:
+   beat=read(beat_path)
+   if 0<=time.time()-beat.get('ts',0)<60:
+    counts=(beat.get('work') or {}).get('counts') or {}
+    if any(counts.get(k,0) for k in ('running','queued','waiting','blocked')):
+     log('sync_reused_node_app deferred: active task counts=',counts)
+     atomic(state,{'state':'existing_node_busy_deferred','release':r['release'],'service_mutated':False});return
+  except Exception:pass
+ selftest_path=task/'selftest.json'
+ old_selftest=read(selftest_path) if selftest_path.is_file() else None
+ was_selftest_ok=bool(old_selftest and old_selftest.get('ok') is True and old_selftest.get('fingerprint')==_taskd_fingerprint(cfg,app))
+ backup_dir=data/('backups/reused-app-'+r['release']+'-'+uuid.uuid4().hex[:8])
+ for f,rel,dest in changed_rows:
+  if dest.is_file():
+   bk=within(backup_dir/rel,backup_dir);bk.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(dest,bk)
+  dest.parent.mkdir(parents=True,exist_ok=True);temp=dest.parent/('.i-'+uuid.uuid4().hex[:12])
+  try:
+   shutil.copyfile(payload/f['path'],temp)
+   if temp.stat().st_size!=f['bytes'] or sha(temp)!=f['sha256']:raise ValueError('staged_copy_integrity_failed')
+   os.replace(temp,dest)
+  finally:
+   if temp.exists():temp.unlink()
+ if needs_policy:
+  if sha(cfgpath)!=before_cfg_sha:raise ValueError('taskd_config_changed_during_upgrade')
+  cfg['requester']['harness_sources']['release_policy']['package_sha256']=target_pkg_sha
+  atomic(cfgpath,cfg)
+ files={'app/'+f['path'][len('node/taskd/app/'):]:{'after':f['sha256']} for f in app_rows}
+ atomic(task/'local-patches.json',{'schema':1,'component':'taskd','files':files,'preserved_existing_fixes':{}})
+ if was_selftest_ok:
+  updated_selftest=dict(old_selftest,fingerprint=_taskd_fingerprint(cfg,app),code_release=r['release'],updated_at=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()))
+  atomic(selftest_path,updated_selftest)
+ try:(task/'reload').touch(exist_ok=True)
+ except OSError:pass
+ if os.name=='nt':
+  try:
+   ps=r"Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'run_taskd\.py.*\bserve\b' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+   execute(['powershell.exe','-NoLogo','-NoProfile','-NonInteractive','-Command',ps],timeout=15)
+  except Exception:pass
+ log('sync_reused_node_app ok release=%s files=%d selftest_preserved=%s'%(r['release'],len(changed_rows),was_selftest_ok))
+ atomic(state,{'state':'existing_node_app_upgraded','release':r['release'],'files_updated':len(changed_rows),'service_mutated':True,'selftest_preserved':was_selftest_ok})
+
 def setup_fresh(args,r,payload,m):
  data=P(r['data_root']);node=P(r['runtime'].get('anet_root',r['runtime']['node_root']));state=data/'setup-state.json'
  if r['node_reused']:
-  atomic(state,{'state':'existing_node_preserved','service_mutated':False});return
+  sync_reused_node_app(args,r,payload,m);return
  if read(node/'desktop-owned-node.json').get('owner')!=OWNER:raise ValueError('fresh_owned_node_required')
  if not m.get('node_release',{}).get('fresh_node_verified'):raise ValueError('requires_verified_node_release')
  python=P(r['runtime']['python_exe']);anet=node/'bin/anet.exe'
@@ -367,8 +530,11 @@ def setup_fresh(args,r,payload,m):
  # The signed official binary creates defaults: closed inbound, no public
  # capabilities, zero spending. It never receives controller/shell/peer flags.
  if not (node/'config.json').exists():execute([anet,'init'],env=env)
- codex=P(read(data/'harness-config.json')['harnesses']['codex']['executable'])
- policy={'broker_script_sha256':sha(P(r['runtime']['backend_root'])/'broker/src/broker.py'),'broker_exe_sha256':sha(python),'codex_exe_sha256':sha(codex) if codex.exists() else '0'*64}
+ codex_cfg=read(data/'harness-config.json')['harnesses']['codex'].get('executable');codex=P(codex_cfg) if codex_cfg else None
+ if codex and codex.exists():codex_sha=sha(codex)
+ else:
+  codex=harnessroot_codex(data);codex_sha='0'*64  # no bundled Codex: the field stays for the policy schema but is no longer compared
+ policy={'broker_script_sha256':sha(P(r['runtime']['backend_root'])/'broker/src/broker.py'),'broker_exe_sha256':sha(python),'codex_exe_sha256':codex_sha}
  existed=cfgpath.exists();before_config_sha=sha(cfgpath) if existed else None
  if not existed:
   cfg={'version':1,'taskd_version':'1.9.4','installed_at':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'installed_ts':time.time(),'transport':{'type':'anet','binary':str(anet),'data_dir':str(node)},'requester':{'clients':['codex'],'discover':True,'codex_command':str(codex),'codex_home':str(requester_home),'owned_sources':{'enabled':True,'release_policy':policy}},'executor':None,'reviewer':None,'guard':[]}
@@ -383,7 +549,7 @@ def setup_fresh(args,r,payload,m):
   previous_owned=(cfg.get('requester') or {}).get('owned_sources',{}).get('release_policy') if existed else None
   policy=migration.preserve_owned_release_policy(previous_owned,policy)
  if (cfg.get('requester') or {}).get('owned_sources',{}).get('release_policy')!=policy:cfg['requester']['owned_sources']={'enabled':True,'release_policy':policy}
- if paired and (cfg.get('requester_artifacts') or {}).get('enabled') is not True:
+ if paired and 'requester_artifacts' not in cfg:
   queue=data/'artifacts/requester-queue';queue.parent.mkdir(parents=True,exist_ok=True)
   # The worker independently checks the paired identity and token in RAM.
   # This code neither copies the connection nor declares authentication valid.
@@ -541,7 +707,6 @@ def maintenance(args):
  if args.action=='uninstall':
   # Code only, exact owned frontend. Preserve stable runtime/backend/node and
   # every unknown file. Active service has no dependency on versioned frontend.
-  stop_running_frontend(program)
   root=within(P(current['frontend_root']),program)
   verify_files(root,current['frontend_files'])
   for f in current['frontend_files']:within(root/f['path'],root).unlink()
@@ -565,22 +730,28 @@ def maintenance(args):
 def main():
  ap=argparse.ArgumentParser();ap.add_argument('--payload',type=P,required=True);ap.add_argument('--self-exe',type=P,required=True);ap.add_argument('--action',choices=['install','repair','rollback','uninstall'],default='install');ap.add_argument('--fixture-root');ap.add_argument('--node-root');ap.add_argument('--backend-root');ap.add_argument('--private-payload',action='store_true');ap.add_argument('--start-services',action='store_true');ap.add_argument('--fail-before-activate',action='store_true');args=ap.parse_args()
  try:
-  payload=plain(args.payload);m=validate_payload(payload)
   program,data=paths(args)
+  import platform
+  log('install_engine start action=%s python=%s os=%s program=%s data=%s payload=%s'%(args.action,sys.version.split()[0],platform.platform(),program,data,args.payload))
+  try:log('free_bytes data_drive=%d'%shutil.disk_usage(data if data.exists() else data.parent).free)
+  except OSError:pass
+  payload=plain(args.payload);m=validate_payload(payload)
   # Also reject before mark/installer.lock changes. install() repeats the check
   # while holding the lifecycle lock, so this early read is not its only gate.
   if args.action in ('install','repair') and not args.start_services:
    current=data/'current.json';last=data/'last-install.json'
    prior=read(current) if current.exists() else read(last) if last.exists() else None
    if prior:preflight_managed_policy_upgrade(args,m,P(prior['runtime'].get('anet_root',prior['runtime']['node_root'])),prior)
-  mark(data)
+  mark(data);commit_log(data)  # owner marker first: a fresh root must not look foreign because of the log folder
   # Native byte-range lock is released by Windows on a crash; no stale lease.
   with open(plain(data/'installer.lock'),'a+b') as lock:
    if os.fstat(lock.fileno()).st_nlink!=1:raise ValueError('nonordinary_installer_lock')
    import msvcrt
    lock.seek(0);lock.write(b'0');lock.flush();lock.seek(0);msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
    result=install(args,payload,m) if args.action in ('install','repair') else maintenance(args)
-  print(json.dumps({'schema':'anet-installer-result/1',**result},ensure_ascii=False));return 0
+  log('result state=%s reason=%s'%(result.get('state'),result.get('reason')));print(json.dumps({'schema':'anet-installer-result/1',**result,**({'log':str(LOGFILE)} if LOGFILE else {})},ensure_ascii=False));return 0
  except Exception as e:
-  print(json.dumps({'schema':'anet-installer-result/1','state':'failed','reason':str(e)[:160],'error_type':type(e).__name__,'business_tasks_sent':0}));return 1
+  log('FAILED %s: %s'%(type(e).__name__,e));log(traceback.format_exc())
+  if LOGFILE is None:temp_log()
+  print(json.dumps({'schema':'anet-installer-result/1','state':'failed','reason':str(e)[:160],'error_type':type(e).__name__,'business_tasks_sent':0,**({'log':str(LOGFILE)} if LOGFILE else {})}));return 1
 if __name__=='__main__':raise SystemExit(main())

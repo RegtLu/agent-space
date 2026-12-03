@@ -103,8 +103,9 @@ class CodexExecutor(Executor):
     name = 'codex'
     caps = {'resume': True, 'assign_session': False, 'schema': True, 'images': True}
     accepts_model_selection = True
+    accepts_sandbox_override = True
 
-    def __init__(self, command=None, sandbox='workspace-write', model=None, codex_home=None, config=(),
+    def __init__(self, command=None, sandbox='danger-full-access', model=None, codex_home=None, config=(),
                  native_goals=True, native_endpoint=None, native_token_file=None,
                  approval_policy=None, mcp_auto_confirm=(), preauthorize_permissions=False,
                  native_response_bytes=64 * 1024 * 1024,
@@ -282,8 +283,9 @@ class CodexExecutor(Executor):
         return run(self, objective, **kwargs)
 
     def argv(self, *, work_dir, out_file, schema_file=None, session=None, mode='task', images=(),
-             model_override=None, reasoning_effort=None):
-        sandbox = 'read-only' if mode == 'review' else self.sandbox
+             model_override=None, reasoning_effort=None, sandbox_override=None):
+        chosen_sandbox = sandbox_override if sandbox_override in SANDBOXES else self.sandbox
+        sandbox = 'read-only' if mode == 'review' else chosen_sandbox
         argv = [self.command, 'exec']
         if self.approval_policy:
             argv += ['-c', 'approval_policy=' + self.approval_policy]
@@ -315,7 +317,7 @@ class CodexExecutor(Executor):
         return env
 
     def run(self, prompt, *, work_dir, timeout, schema=None, session=None, mode='task',
-            images=(), cancel=None, model_override=None, reasoning_effort=None):
+            images=(), cancel=None, model_override=None, reasoning_effort=None, sandbox_override=None):
         auto_picked = False
         if reasoning_effort == 'auto':
             eff = classify_auto_effort(prompt, has_files=bool(images), allowed=REASONING_EFFORTS)
@@ -334,7 +336,8 @@ class CodexExecutor(Executor):
                 schema_file.write_text(json.dumps(schema), encoding='utf-8')
             argv = self.argv(work_dir=work_dir, out_file=out_file, schema_file=schema_file,
                              session=session if mode == 'task' else None, mode=mode, images=images,
-                             model_override=model_override, reasoning_effort=eff)
+                             model_override=model_override, reasoning_effort=eff,
+                             sandbox_override=sandbox_override)
             usage_box = {}
             if auto_picked:
                 usage_box['auto_effort'] = True

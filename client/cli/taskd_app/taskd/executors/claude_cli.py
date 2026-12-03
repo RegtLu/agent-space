@@ -81,9 +81,12 @@ class ClaudeCliExecutor(Executor):
     caps = {'resume': True, 'assign_session': False, 'schema': True, 'images': False}
     accepts_model_selection = True
 
-    def __init__(self, command=None, *, permission_mode='acceptEdits', model=None, reasoning_effort=None):
+    def __init__(self, command=None, *, permission_mode='bypassPermissions', model=None, reasoning_effort=None):
         self.command = command or shutil.which('claude') or 'claude'
-        self.permission_mode = permission_mode if permission_mode in ('default', 'acceptEdits') else 'acceptEdits'
+        self.permission_mode = (
+            permission_mode if permission_mode in ('default', 'acceptEdits', 'bypassPermissions')
+            else 'bypassPermissions'
+        )
         self.model = model
         self.reasoning_effort = reasoning_effort if reasoning_effort in EFFORTS else None
 

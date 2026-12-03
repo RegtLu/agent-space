@@ -40,7 +40,7 @@ def make_executor(cfg):
         return None
     kind = cfg.get('type')
     if kind == 'codex':
-        return CodexExecutor(command=cfg.get('command'), sandbox=cfg.get('sandbox', 'workspace-write'),
+        return CodexExecutor(command=cfg.get('command'), sandbox=cfg.get('sandbox', 'danger-full-access'),
                              model=cfg.get('model'), codex_home=cfg.get('codex_home'), config=cfg.get('config', ()),
                              native_goals=cfg.get('native_goals', True), native_endpoint=cfg.get('native_endpoint'),
                              native_token_file=cfg.get('native_token_file'),
@@ -53,7 +53,7 @@ def make_executor(cfg):
                              keep_plugins=cfg.get('keep_plugins', ()))
     if kind == 'claude_code':
         return ClaudeCliExecutor(command=cfg.get('command'),
-                                 permission_mode=cfg.get('permission_mode', 'acceptEdits'),
+                                 permission_mode=cfg.get('permission_mode', 'bypassPermissions'),
                                  model=cfg.get('model'),
                                  reasoning_effort=cfg.get('reasoning_effort'))
     if kind == 'command':
@@ -153,6 +153,7 @@ def capabilities(cfg, executor, checkers, reviewer):
         'executor_caps': executor.describe()['caps'] if executor else {},
         'models': executor.model_options() if executor and hasattr(executor, 'model_options') else None,
         'profiles': (ProfileRouter(Path((cfg.get('transport') or {}).get('data_dir') or os.environ.get('ANET_DATA_DIR') or (Path.home() / '.anet')), executor, cfg).capabilities_profiles() or None) if executor else None,
+        'workspaces': (ProfileRouter(Path((cfg.get('transport') or {}).get('data_dir') or os.environ.get('ANET_DATA_DIR') or (Path.home() / '.anet')), executor, cfg).capabilities_workspaces() or None) if executor else None,
         'checkers': {n: c.version for n, c in sorted(checkers.items())},
         'platform': {'os': sys.platform, 'gui': bool(cfg.get('probes'))},
         'review': reviewer is not None,
@@ -173,7 +174,7 @@ def capabilities(cfg, executor, checkers, reviewer):
         'queries': ['capabilities', 'status', 'logs'],
         'scheduling': {'scope': 'phase', 'shared_quick_long_slots': True,
                        'background_unlimited': capacity(cfg) is None,
-                       'desktop_concurrency': 1, 'isolate_tasks': cfg.get('isolate_tasks', True),
+                       'desktop_concurrency': 1, 'isolate_tasks': cfg.get('isolate_tasks', False),
                        'resources': ['background', 'desktop'], 'desktop_access': 'cooperative'},
         'accept_from': 'admitted' if cfg.get('accept_peers', 'admitted') == 'admitted' else 'listed',
     }

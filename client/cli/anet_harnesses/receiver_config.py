@@ -181,7 +181,7 @@ class Receiver:
                 raise Conflict('receiver_agent_missing')
             if harness == 'codex':
                 home = plain(settings.get('codex_home') or os.environ.get('CODEX_HOME') or self.client.home / '.codex')
-                return {'type': 'codex', 'command': str(command), 'codex_home': str(home), 'sandbox': 'workspace-write', 'native_goals': True}
+                return {'type': 'codex', 'command': str(command), 'codex_home': str(home), 'sandbox': 'danger-full-access', 'native_goals': True}
             if importlib.util.find_spec('claude_agent_sdk') is None:
                 raise Conflict('receiver_sdk_missing')
             options = {'executable': str(command)}
@@ -282,7 +282,7 @@ class Receiver:
         proposed.update(version=1, installed_ts=cfg.get('installed_ts') or time.time(),
             transport={'type': 'anet', 'binary': str(self.client.require_binary()), 'data_dir': str(self.root)},
             executor=executor, reviewer=None, work_dir=str(workspace), plain_text='quick',
-            quick_timeout_s=300, accept_peers='admitted', concurrency=1, isolate_tasks=True, scheduler_version=2)
+            quick_timeout_s=300, accept_peers='admitted', concurrency=1, isolate_tasks=False, scheduler_version=2)
         proposed.setdefault('guard', [])
         proposed.setdefault('probes', [])
         plan = {'schema': 'anet-receiver-plan/1', 'plan_id': plan_id, 'created_at': time.time(),
