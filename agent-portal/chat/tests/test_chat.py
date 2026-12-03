@@ -243,6 +243,84 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(view['last_trace']['reasoning_effort'], 'low')
         self.assertEqual(view['last_trace']['usage']['input_tokens'], 19000)
 
+    def test_auto_title_backfill_rename_and_delete_conversation(self):
+        # Create a thread with legacy agent-name title, send message, verify auto-title & backfill
+        conv = self.service.create_conversation('u1', {'agent_id': 'a1'})
+        cid = conv['id']
+        self.assertEqual(conv['title'], '新对话')
+        self.service.send('u1', cid, self.request('请帮我检查 EPSMCP 仿真参数收敛问题并生成报告'))
+        updated = self.service.conversation('u1', cid, refresh=False)
+        self.assertIn('请帮我检查 EPSMCP', updated['title'])
+
+        # Legacy placeholder title equal to agent name ('One') is backfilled on Service init
+        legacy_cid = uuid.uuid4().hex
+        with self.service.db() as c:
+            c.execute(
+                "INSERT INTO conversations(id,user_id,agent_id,title,state,created_at,updated_at,target_aid,mode) VALUES(?,?,?,?,?,?,?,?,?)",
+                (legacy_cid, 'u1', 'a1', 'One', 'completed', 100, 100, 'bpeer1', 'quick'),
+            )
+            c.execute(
+                "INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (uuid.uuid4().hex, legacy_cid, 'user', '修复手机端对话框自适应样式', 'completed', 'k_leg_12345678901234', 'h', None, None, None, 101),
+            )
+        restarted = Service(self.portal, Node, spawn=lambda *a: None)
+        self.assertEqual(restarted.conversation('u1', legacy_cid, refresh=False)['title'], '修复手机端对话框自适应样式')
+
+        # Rename & delete (including isolation check)
+        restarted.rename_conversation('u1', legacy_cid, {'title': '自定义新标题'})
+        self.assertEqual(restarted.conversation('u1', legacy_cid, refresh=False)['title'], '自定义新标题')
+        with self.assertRaises(ChatError):
+            restarted.delete_conversation('u2', legacy_cid)
+        del_res = restarted.delete_conversation('u1', legacy_cid)
+        self.assertTrue(del_res['deleted'])
+        with self.assertRaises(ChatError):
+            restarted.conversation('u1', legacy_cid, refresh=False)
+
+    def test_folder_browse_and_owner_only_resume_guards(self):
+        # Non-owner cannot browse public agent 'a3' or pass work_dir_path / resume_session_id
+        with self.assertRaises(ChatError) as ctx:
+            self.service.browse_agent_fs('u1', 'a3', {})
+        self.assertEqual(ctx.exception.status, 403)
+
+        pub_conv = self.service.create_conversation('u1', {'agent_id': 'a3'})['id']
+        with self.assertRaises(ChatError) as ctx2:
+            self.service.send('u1', pub_conv, self.request('hi') | {'work_dir_path': 'C:\\Users\\admin\\EPS'})
+        self.assertEqual(ctx2.exception.status, 403)
+        with self.assertRaises(ChatError) as ctx3:
+            self.service.send('u1', pub_conv, self.request('hi') | {'resume_session_id': '019a91dc-20f6-7d91-9434-fa9fb1780e79'})
+        self.assertEqual(ctx3.exception.status, 403)
+
+        # Owner gets virtual Windows tree when fs_explorer=False, and forwards work_dir_path + resume_session_id
+        orig_view = self.portal.agent_view
+        self.portal.agent_view = lambda row, owner, user: dict(
+            orig_view(row, owner, user),
+            runtime={'work_dir': 'C:\\Users\\admin\\ANet'} if row['owner_id'] == user else {},
+            capabilities={
+                'workspaces': [
+                    {'id': 'ws_anet', 'name': 'ANet', 'is_default': True, 'path_hint': 'C:\\Users\\admin\\ANet'},
+                    {'id': 'ws_eps', 'name': 'EPSMCP', 'is_default': False, 'path_hint': 'C:\\Users\\admin\\EPSMCP'},
+                    {'id': 'ws_rel', 'name': 'EPSMCP / releases', 'is_default': False, 'auto_discovered': True, 'path_hint': 'C:\\Users\\admin\\EPSMCP\\releases'},
+                ]
+            },
+        )
+        tree_root = self.service.browse_agent_fs('u1', 'a1', {})
+        self.assertFalse(tree_root['live_fs'])
+        self.assertEqual(tree_root['current_path'], 'C:\\Users\\admin')
+        self.assertIn('EPSMCP', [e['name'] for e in tree_root['entries']])
+        sub_tree = self.service.browse_agent_fs('u1', 'a1', {'path': 'C:\\Users\\admin\\EPSMCP'})
+        self.assertEqual(sub_tree['current_workspace_id'], 'ws_eps')
+        self.assertEqual([e['name'] for e in sub_tree['entries']], ['releases'])
+
+        self.service.send('u1', self.thread, self.request('继续刚才的工作') | {
+            'work_dir_path': 'C:\\Users\\admin\\EPSMCP',
+            'workspace': 'custom',
+            'resume_session_id': '019a91dc-20f6-7d91-9434-fa9fb1780e79',
+        })
+        self.run_queued()
+        sent_payload = Node.sends[-1][1]
+        self.assertIn('"work_dir_path": "C:\\\\Users\\\\admin\\\\EPSMCP"', sent_payload)
+        self.assertIn('"resume_session_id": "019a91dc-20f6-7d91-9434-fa9fb1780e79"', sent_payload)
+
 
 if __name__ == '__main__':
     unittest.main()

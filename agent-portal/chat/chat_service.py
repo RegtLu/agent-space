@@ -3,11 +3,14 @@ import base64
 import hashlib
 import json
 import mimetypes
+import ntpath
 import os
 from pathlib import Path
+import posixpath
 import queue
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
@@ -17,8 +20,60 @@ from contextlib import contextmanager
 ACTIVE = {'sending', 'submitted', 'working', 'running', 'unknown', 'unverified'}
 QUEUEABLE = {'sending', 'submitted', 'working', 'running'}
 TERMINAL = {'completed', 'failed', 'canceled', 'cancelled', 'rejected'}
-SCOPES = {'chat:read', 'chat:write'}
+SCOPES = {'chat:read', 'chat:write', 'agents:read', 'delegate:quick', 'delegate:long', 'artifacts:read'}
+SCOPE_EQUIVALENTS = {
+    'chat:read': {'chat:read', 'agents:read'},
+    'agents:read': {'agents:read', 'chat:read'},
+    'artifacts:read': {'artifacts:read', 'chat:read'},
+    'chat:write': {'chat:write', 'delegate:quick'},
+    'delegate:quick': {'delegate:quick', 'chat:write'},
+    'delegate:long': {'delegate:long', 'chat:write'},
+}
+APPROVAL_POLICIES = ('auto', 'cross_owner', 'long_only', 'always')
+GRANT_APPROVAL_MODES = ('inherit', 'auto', 'long_only', 'always')
+PROFILE_SLUG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{1,39}$')
 MAX_QUEUED = 5
+
+
+def _scope_allows(granted, required):
+    allowed = SCOPE_EQUIVALENTS.get(required, {required})
+    return bool(set(granted or ()) & allowed)
+
+
+def _normalize_grants(agent_ids, raw_grants):
+    if raw_grants is None:
+        return {}
+    if not isinstance(raw_grants, dict):
+        raise ChatError('角色与模式权限配置格式无效。')
+    allowed_ids = set(agent_ids or ())
+    out = {}
+    for aid, cfg in raw_grants.items():
+        if aid not in allowed_ids:
+            continue
+        if not isinstance(cfg, dict):
+            raise ChatError('智能体细粒度权限配置必须为对象。')
+        raw_profiles = cfg.get('profiles')
+        profiles = []
+        if raw_profiles is not None:
+            if not isinstance(raw_profiles, list) or len(raw_profiles) > 32:
+                raise ChatError('允许的角色画像列表格式无效。')
+            for p in raw_profiles:
+                if not isinstance(p, str) or not PROFILE_SLUG_RE.fullmatch(p):
+                    raise ChatError('允许的角色画像标识格式无效。')
+                if p not in profiles:
+                    profiles.append(p)
+        raw_modes = cfg.get('modes')
+        if raw_modes is None:
+            modes = ['quick', 'long']
+        else:
+            if not isinstance(raw_modes, list) or not raw_modes or any(m not in ('quick', 'long') for m in raw_modes):
+                raise ChatError('允许的任务模式只能为 quick 或 long。')
+            modes = list(dict.fromkeys(raw_modes))
+        approval = cfg.get('approval', 'inherit')
+        if approval not in GRANT_APPROVAL_MODES:
+            raise ChatError('审批策略无效。')
+        out[aid] = {'profiles': profiles, 'modes': modes, 'approval': approval}
+    return out
 MAX_ATTACHMENTS = 4
 MAX_ATTACHMENTS_BYTES = 2_200_000
 SAFE_INLINE_IMAGES = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
@@ -170,6 +225,10 @@ def progress_view(value, created_at):
         view['profile_name'] = value['profile_name'].strip()[:40]
     if value.get('harness') in ('codex', 'claude_code', 'deepseek_harness'):
         view['harness'] = value['harness']
+    if isinstance(value.get('workspace'), str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,48}', value['workspace']):
+        view['workspace'] = value['workspace']
+    if isinstance(value.get('workspace_name'), str) and value['workspace_name'].strip():
+        view['workspace_name'] = value['workspace_name'].strip()[:56]
     if isinstance(value.get('auto_effort'), bool):
         view['auto_effort'] = value['auto_effort']
     elif isinstance(usage, dict) and isinstance(usage.get('auto_effort'), bool):
@@ -191,6 +250,168 @@ def _split_completed_trace(body, task_id):
     return head.rstrip(), status_text, parsed
 
 
+def _auto_title(raw_text, fallback='新对话'):
+    """Generate a concise human-readable conversation title from the first user message."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return fallback
+    s = raw_text.strip()
+    att_m = re.match(r'^\[附带文件:\s*([^\]]+)\]\s*(.*)$', s, re.S)
+    if att_m:
+        s = att_m.group(2).strip() or f'附件 {att_m.group(1).strip()}'
+    s = re.sub(r'```[\s\S]*?```', ' ', s)
+    s = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', s)
+    s = re.sub(r'https?://\S+', '', s)
+    s = re.sub(r'[#*>`~_]+', ' ', s)
+    lines = [re.sub(r'\s+', ' ', ln).strip(' ，,。；;：:！!？?-—·') for ln in s.splitlines()]
+    first = next((ln for ln in lines if ln), '')
+    if not first:
+        return fallback
+    clause = re.split(r'[。！？!?\n；;]', first)[0].strip()
+    candidate = clause if len(clause) >= 4 else first
+    if len(candidate) > 26:
+        return candidate[:26].rstrip() + '…'
+    return candidate
+
+
+def _virtual_browse_tree(req_path, default_work_dir, workspaces):
+    """Build a navigable folder tree from known agent paths when live fs_explorer is unavailable."""
+    ws_list = [w for w in (workspaces or []) if isinstance(w, dict) and w.get('path_hint')]
+    raw_paths = [str(w['path_hint']).strip() for w in ws_list if str(w.get('path_hint') or '').strip()]
+    def_wd = str(default_work_dir or '').strip()
+    if def_wd:
+        raw_paths.insert(0, def_wd)
+    is_win = any(bool(re.match(r'^[A-Za-z]:[\\/]', p)) or ('\\' in p) for p in raw_paths)
+    pmod = ntpath if is_win else posixpath
+    sep = '\\' if is_win else '/'
+
+    def _norm(p):
+        if not p:
+            return ''
+        s = str(p).strip().replace('/' if is_win else '\\', sep)
+        if is_win and re.fullmatch(r'[A-Za-z]:', s):
+            return s + '\\'
+        return pmod.normpath(s)
+
+    def _ckey(p):
+        n = _norm(p)
+        return n.lower() if is_win else n
+
+    ws_by_key = {}
+    for w in ws_list:
+        ph = _norm(w['path_hint'])
+        if ph:
+            ws_by_key[_ckey(ph)] = w
+
+    children_map = {}
+    canonical_display = {}
+
+    def _register_chain(full_p):
+        cur = _norm(full_p)
+        if not cur or cur == '.':
+            return
+        canonical_display.setdefault(_ckey(cur), cur)
+        while True:
+            parent = pmod.dirname(cur)
+            if not parent or parent == cur:
+                canonical_display.setdefault(_ckey(cur), cur)
+                break
+            canonical_display.setdefault(_ckey(parent), parent)
+            children_map.setdefault(_ckey(parent), set()).add(_ckey(cur))
+            cur = parent
+
+    for rp in raw_paths:
+        _register_chain(rp)
+
+    if not canonical_display:
+        root_fallback = 'C:\\' if is_win else '/'
+        canonical_display[_ckey(root_fallback)] = root_fallback
+
+    norm_def = _norm(def_wd) if def_wd else ( _norm(raw_paths[0]) if raw_paths else ('C:\\' if is_win else '/') )
+    if req_path and str(req_path).strip():
+        target = _norm(req_path)
+        canonical_display.setdefault(_ckey(target), target)
+    else:
+        def_key = _ckey(norm_def)
+        def_parent = pmod.dirname(norm_def)
+        if not children_map.get(def_key) and def_parent and def_parent != norm_def and len(children_map.get(_ckey(def_parent), ())) >= 2:
+            target = canonical_display.get(_ckey(def_parent), def_parent)
+        else:
+            target = canonical_display.get(def_key, norm_def)
+
+    tkey = _ckey(target)
+    target_disp = canonical_display.get(tkey, target)
+    parent_raw = pmod.dirname(target_disp)
+    parent_path = canonical_display.get(_ckey(parent_raw), parent_raw) if (parent_raw and _ckey(parent_raw) != tkey) else None
+
+    crumbs = []
+    cur_c = target_disp
+    chain = []
+    while cur_c:
+        chain.append(cur_c)
+        pr = pmod.dirname(cur_c)
+        if not pr or _ckey(pr) == _ckey(cur_c):
+            break
+        cur_c = canonical_display.get(_ckey(pr), pr)
+    for item_p in reversed(chain):
+        lbl = pmod.basename(item_p.rstrip('\\/')) or item_p.rstrip('\\/') or item_p
+        crumbs.append({'name': lbl, 'path': item_p})
+
+    roots = []
+    seen_roots = set()
+
+    def _add_root(name, rpath, kind='workspace'):
+        if not rpath:
+            return
+        rk = _ckey(rpath)
+        if rk in seen_roots:
+            return
+        seen_roots.add(rk)
+        roots.append({'name': name[:40], 'path': canonical_display.get(rk, _norm(rpath)), 'kind': kind})
+
+    if def_wd:
+        _add_root(f'默认 ({pmod.basename(norm_def.rstrip(sep)) or norm_def})', norm_def, 'workspace')
+    if def_wd:
+        dp = pmod.dirname(norm_def)
+        if dp and _ckey(dp) != _ckey(norm_def):
+            _add_root(pmod.basename(dp.rstrip(sep)) or dp, dp, 'home')
+    for w in ws_list:
+        if not w.get('auto_discovered'):
+            _add_root(str(w.get('name') or pmod.basename(_norm(w['path_hint']))), w['path_hint'], 'workspace')
+    for ck, disp in sorted(canonical_display.items()):
+        pr = pmod.dirname(disp)
+        if not pr or _ckey(pr) == ck:
+            _add_root(f'{disp.rstrip(sep)} 盘' if is_win else '根目录 /', disp, 'drive')
+
+    entries = []
+    for child_key in children_map.get(tkey, set()):
+        cdisp = canonical_display[child_key]
+        cname = pmod.basename(cdisp.rstrip('\\/')) or cdisp
+        wmatch = ws_by_key.get(child_key)
+        row_e = {
+            'name': cname[:80],
+            'path': cdisp,
+            'is_project': bool(wmatch) or (_ckey(norm_def) == child_key),
+        }
+        if wmatch and wmatch.get('id'):
+            row_e['workspace_id'] = wmatch['id']
+        entries.append(row_e)
+    entries.sort(key=lambda e: (not e.get('is_project'), e['name'].lower()))
+    cur_ws = ws_by_key.get(tkey)
+    return {
+        'ok': True,
+        'live_fs': False,
+        'current_path': target_disp,
+        'current_name': pmod.basename(target_disp.rstrip('\\/')) or target_disp,
+        'current_is_project': bool(cur_ws) or (tkey == _ckey(norm_def)),
+        'current_workspace_id': cur_ws['id'] if cur_ws and cur_ws.get('id') else None,
+        'parent_path': parent_path,
+        'breadcrumbs': crumbs,
+        'roots': roots[:16],
+        'entries': entries,
+        'sessions': [],
+    }
+
+
 class ChatError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
@@ -207,13 +428,17 @@ class Service:
         self.polling = set()
         self.subscribers = {}
         self.dispatch_progress = {}
+        self.on_state_change = None
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with self.db() as c:
             c.executescript('''
+                PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS tokens(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,name TEXT NOT NULL,
                   digest TEXT NOT NULL UNIQUE,prefix TEXT NOT NULL,agent_ids TEXT NOT NULL,scopes TEXT NOT NULL,
                   created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,last_used_at INTEGER,revoked INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS pa_token_usage(token_id TEXT NOT NULL,day TEXT NOT NULL,calls INTEGER NOT NULL,
+                  PRIMARY KEY(token_id,day));
                 CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,agent_id TEXT NOT NULL,
                   title TEXT NOT NULL,state TEXT NOT NULL,task_id TEXT,source_aid TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,conversation_id TEXT NOT NULL,role TEXT NOT NULL,text TEXT NOT NULL,
@@ -222,14 +447,64 @@ class Service:
                 CREATE INDEX IF NOT EXISTS chat_owner ON conversations(user_id,updated_at);
                 CREATE INDEX IF NOT EXISTS chat_messages ON messages(conversation_id,created_at);
             ''')
+            t_columns = {r[1] for r in c.execute('PRAGMA table_info(tokens)')}
+            for col_def in (
+                'grants TEXT',
+                "approval_policy TEXT DEFAULT 'auto'",
+                'daily_quota INTEGER DEFAULT 200',
+                "kind TEXT DEFAULT 'pat'",
+                'client_id TEXT',
+                'client_name TEXT',
+                'callback_url TEXT',
+                'webhook_secret TEXT',
+                'previous_digest TEXT',
+                'previous_until INTEGER',
+            ):
+                cname = col_def.split()[0]
+                if cname not in t_columns:
+                    c.execute('ALTER TABLE tokens ADD COLUMN ' + col_def)
             columns = {r[1] for r in c.execute('PRAGMA table_info(conversations)')}
-            for column in ('active_message_id', 'target_aid', 'peer_session_id'):
+            for column in ('active_message_id', 'target_aid', 'peer_session_id', 'mode',
+                           'caller_token_id', 'caller_label', 'callback_url', 'webhook_secret', 'last_notified_key',
+                           'work_dir_path', 'workspace_id', 'workspace_label', 'resumed_session_id', 'resumed_session_title'):
                 if column not in columns:
                     c.execute('ALTER TABLE conversations ADD COLUMN ' + column + ' TEXT')
             # A process crash may have happened after delivery. Never replay it.
             c.execute("UPDATE messages SET state='unknown' WHERE state='sending'")
             c.execute("UPDATE conversations SET state='unknown' WHERE state='sending'")
+        self._backfill_generic_titles()
         self.path.chmod(0o600)
+
+    def _backfill_generic_titles(self):
+        """Replace placeholder agent-name conversation titles with auto-generated titles from first user message."""
+        try:
+            with self.p.db() as pc:
+                agent_names = {r['id']: r['name'] for r in pc.execute('SELECT id,name FROM agents')}
+        except Exception:
+            agent_names = {}
+        with self.db() as c:
+            rows = c.execute('SELECT id,agent_id,title FROM conversations').fetchall()
+            for row in rows:
+                cur_title = (row['title'] or '').strip()
+                aname = (agent_names.get(row['agent_id']) or '').strip()
+                if cur_title and cur_title not in ('新对话', aname):
+                    continue
+                first_msg = c.execute(
+                    "SELECT text FROM messages WHERE conversation_id=? AND role='user' ORDER BY created_at ASC,rowid ASC LIMIT 1",
+                    (row['id'],),
+                ).fetchone()
+                if first_msg and first_msg['text']:
+                    next_title = _auto_title(first_msg['text'], cur_title or '新对话')
+                    if next_title and next_title != cur_title:
+                        c.execute('UPDATE conversations SET title=? WHERE id=?', (next_title, row['id']))
+
+    def _emit_state_change(self, user_id, conversation_id, state):
+        cb = self.on_state_change
+        if callable(cb):
+            try:
+                cb(user_id, conversation_id, state)
+            except Exception:
+                pass
 
     def _record_dispatch_step(self, conversation_id, kind, label, detail='', *, reset=False):
         now_wall = round(time.time(), 2)
@@ -396,24 +671,123 @@ class Service:
             _, a = self.agent(user_id, aid, principal)
             ready = bool(a.get('receive_ready'))
             caps = a.get('capabilities') if isinstance(a.get('capabilities'), dict) else None
-            result.append({k: a.get(k) for k in ('id', 'name', 'description', 'executor', 'status', 'is_owner')}
-                          | {'can_chat': ready, 'reason': '' if ready else '设备未上线或接收任务尚未就绪',
-                             'models': caps.get('models') if caps else None,
-                             'profiles': caps.get('profiles') if caps else None})
+            profiles = caps.get('profiles') if caps else None
+            grant = None
+            if principal:
+                raw_g = (principal.get('grants') or {}).get(aid) or {}
+                allowed_profiles = raw_g.get('profiles') or []
+                if allowed_profiles and isinstance(profiles, list):
+                    profiles = [p for p in profiles if isinstance(p, dict) and p.get('id') in allowed_profiles]
+                grant = {
+                    'profiles': list(allowed_profiles),
+                    'modes': list(raw_g.get('modes') or ['quick', 'long']),
+                    'approval': raw_g.get('approval') if raw_g.get('approval') not in (None, 'inherit') else (principal.get('approval_policy') or 'auto'),
+                }
+            is_own = bool(a.get('is_owner'))
+            rt = a.get('runtime') if isinstance(a.get('runtime'), dict) else {}
+            row_out = ({k: a.get(k) for k in ('id', 'name', 'description', 'executor', 'status', 'is_owner', 'owner_name')}
+                       | {'can_chat': ready, 'long_task': bool(a.get('long_task')),
+                          'reason': '' if ready else '设备未上线或接收任务尚未就绪',
+                          'models': caps.get('models') if caps else None,
+                          'profiles': profiles,
+                          'workspaces': caps.get('workspaces') if caps else None,
+                          'fs_explorer': bool(caps and caps.get('fs_explorer') and is_own),
+                          'codex_session_resume': bool(caps and caps.get('codex_session_resume') and is_own),
+                          'work_dir': rt.get('work_dir') if is_own else None,
+                          'limits': {k: caps.get(k) for k in ('max_hours', 'max_steps') if caps and caps.get(k) is not None} if caps else None})
+            if grant is not None:
+                row_out['grant'] = grant
+            result.append(row_out)
         return {'agents': result}
+
+    def resolve_agent_grant(self, user_id, agent_id, principal=None, *, mode='quick', req_profile=None, ready=False):
+        if mode not in ('quick', 'long'):
+            raise ChatError('任务模式只能为 quick 或 long。')
+        a_row, a_view = self.agent(user_id, agent_id, principal, ready=ready)
+        if mode == 'long' and not a_view.get('long_task'):
+            raise ChatError('目标智能体当前未声明 taskd 长任务支持，请改用 quick 模式。', 422)
+        if not principal:
+            return a_row, a_view, req_profile, False, ''
+        needed_scope = 'delegate:long' if mode == 'long' else 'delegate:quick'
+        if not _scope_allows(principal.get('scopes'), needed_scope):
+            raise ChatError('此令牌缺少所需权限。', 403)
+        raw_g = (principal.get('grants') or {}).get(agent_id) or {}
+        allowed_modes = raw_g.get('modes') or ['quick', 'long']
+        if mode not in allowed_modes:
+            raise ChatError('此令牌未被授权在该智能体上发起长任务。' if mode == 'long' else '此令牌未被授权在该智能体上发起快速调用。', 403)
+        allowed_profiles = raw_g.get('profiles') or []
+        effective_profile = req_profile
+        if allowed_profiles:
+            if effective_profile is None:
+                if len(allowed_profiles) == 1:
+                    effective_profile = allowed_profiles[0]
+                else:
+                    raise ChatError('此令牌受角色边界限制，请指定允许的角色之一：' + ', '.join(allowed_profiles), 403)
+            elif effective_profile not in allowed_profiles:
+                raise ChatError('此令牌仅允许在该智能体上使用角色：' + ', '.join(allowed_profiles), 403)
+        eff_approval = raw_g.get('approval')
+        if eff_approval in (None, 'inherit'):
+            eff_approval = principal.get('approval_policy') or 'auto'
+        needs_approval, reason = False, ''
+        if eff_approval == 'always':
+            needs_approval, reason = True, '令牌策略要求每次执行前由用户本人确认'
+        elif eff_approval == 'long_only' and mode == 'long':
+            needs_approval, reason = True, '令牌策略要求发起长任务前由用户本人确认'
+        elif eff_approval == 'cross_owner' and not a_view.get('is_owner'):
+            needs_approval, reason = True, '跨成员调用他人公开智能体需由用户本人确认'
+        return a_row, a_view, effective_profile, needs_approval, reason
 
     @staticmethod
     def token_view(row):
-        return {k: row[k] for k in ('id', 'name', 'prefix', 'created_at', 'expires_at', 'last_used_at')} | {
-            'agent_ids': json.loads(row['agent_ids']), 'scopes': json.loads(row['scopes']),
-            'revoked': bool(row['revoked']), 'expired': row['expires_at'] <= int(time.time())}
+        d = dict(row)
+        try:
+            grants = json.loads(d.get('grants') or '{}')
+            if not isinstance(grants, dict):
+                grants = {}
+        except ValueError:
+            grants = {}
+        return {k: d.get(k) for k in ('id', 'name', 'prefix', 'created_at', 'expires_at', 'last_used_at')} | {
+            'agent_ids': json.loads(d['agent_ids']),
+            'scopes': json.loads(d['scopes']),
+            'grants': grants,
+            'approval_policy': d.get('approval_policy') or 'auto',
+            'daily_quota': d['daily_quota'] if isinstance(d.get('daily_quota'), int) else 200,
+            'kind': d.get('kind') or 'pat',
+            'client_id': d.get('client_id'),
+            'client_name': d.get('client_name'),
+            'callback_url': d.get('callback_url') or '',
+            'has_callback': bool(d.get('callback_url')),
+            'revoked': bool(d['revoked']),
+            'expired': d['expires_at'] <= int(time.time()),
+        }
 
     def tokens(self, user_id):
         self.user(user_id)
+        day = time.strftime('%Y-%m-%d', time.gmtime())
         with self.db() as c:
-            return {'tokens': [self.token_view(r) for r in c.execute('SELECT * FROM tokens WHERE user_id=? ORDER BY created_at DESC', (user_id,))]}
+            usage = {r['token_id']: r['calls'] for r in c.execute('SELECT token_id,calls FROM pa_token_usage WHERE day=?', (day,))}
+            return {'tokens': [self.token_view(r) | {'calls_today': usage.get(r['id'], 0)}
+                               for r in c.execute('SELECT * FROM tokens WHERE user_id=? ORDER BY created_at DESC', (user_id,))]}
 
-    def create_token(self, user_id, data):
+    @staticmethod
+    def _validate_callback_url(raw_url, base_url=''):
+        if raw_url in (None, ''):
+            return None
+        if not isinstance(raw_url, str) or len(raw_url.strip()) > 500:
+            raise ChatError('回调地址长度无效。')
+        u = raw_url.strip()
+        from urllib.parse import urlsplit
+        parsed = urlsplit(u)
+        local_dev = str(base_url).startswith(('http://127.0.0.1', 'http://localhost'))
+        if parsed.username or parsed.password or parsed.fragment or not parsed.netloc:
+            raise ChatError('回调地址格式无效。')
+        if parsed.scheme == 'https':
+            return u
+        if local_dev and parsed.scheme == 'http' and (parsed.hostname in ('127.0.0.1', 'localhost')):
+            return u
+        raise ChatError('异步通知回调地址必须使用 HTTPS。')
+
+    def create_token(self, user_id, data, *, kind='pat', client_id=None, client_name=None):
         self.user(user_id)
         name = data.get('name', '')
         ids, scopes, days = data.get('agent_ids'), data.get('scopes'), data.get('expires_days', 30)
@@ -421,9 +795,19 @@ class Service:
             raise ChatError('令牌名称应为 1–60 个字符。')
         if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or any(not isinstance(x, str) for x in ids):
             raise ChatError('请明确选择至少一个智能体。')
-        if not isinstance(scopes, list) or not scopes or any(s not in SCOPES for s in scopes) or type(days) is not int or days not in (7, 30, 90):
+        if not isinstance(scopes, list) or not scopes or any(s not in SCOPES for s in scopes) or type(days) is not int or days not in (1, 7, 30, 90, 180):
             raise ChatError('令牌权限或有效期无效。')
-        for aid in ids:
+        approval_policy = data.get('approval_policy', 'auto')
+        if approval_policy not in APPROVAL_POLICIES:
+            raise ChatError('令牌审批策略无效。')
+        daily_quota = data.get('daily_quota', 200)
+        if type(daily_quota) is not int or not 0 <= daily_quota <= 5000:
+            raise ChatError('每日调用配额需为 0–5000 的整数。')
+        norm_ids = sorted(set(ids))
+        grants = _normalize_grants(norm_ids, data.get('grants'))
+        callback_url = self._validate_callback_url(data.get('callback_url'), getattr(self.p, 'BASE', ''))
+        webhook_secret = ('whsec_' + secrets.token_urlsafe(24)) if callback_url else None
+        for aid in norm_ids:
             self.agent(user_id, aid)
         token = 'anet_' + secrets.token_urlsafe(32)
         identifier, now = uuid.uuid4().hex, int(time.time())
@@ -431,43 +815,254 @@ class Service:
             c.execute('BEGIN IMMEDIATE')
             if c.execute('SELECT COUNT(*) FROM tokens WHERE user_id=? AND revoked=0 AND expires_at>?', (user_id, now)).fetchone()[0] >= 25:
                 raise ChatError('有效令牌最多 25 个，请先撤销不再使用的令牌。', 409)
-            c.execute('INSERT INTO tokens VALUES(?,?,?,?,?,?,?,?,?,?,0)', (identifier, user_id, name.strip(), hashlib.sha256(token.encode()).hexdigest(), token[:13], json.dumps(sorted(set(ids))), json.dumps(sorted(set(scopes))), now, now + days * 86400, None))
+            c.execute('''INSERT INTO tokens(
+                id,user_id,name,digest,prefix,agent_ids,scopes,created_at,expires_at,last_used_at,revoked,
+                grants,approval_policy,daily_quota,kind,client_id,client_name,callback_url,webhook_secret
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?)''', (
+                identifier, user_id, name.strip(), hashlib.sha256(token.encode()).hexdigest(), token[:13],
+                json.dumps(norm_ids), json.dumps(sorted(set(scopes))), now, now + days * 86400, None,
+                json.dumps(grants, ensure_ascii=False), approval_policy, daily_quota, kind, client_id, client_name,
+                callback_url, webhook_secret,
+            ))
             row = c.execute('SELECT * FROM tokens WHERE id=?', (identifier,)).fetchone()
-        return {'token': token, 'record': self.token_view(row)}
+        out = {'token': token, 'record': self.token_view(row)}
+        if webhook_secret:
+            out['webhook_secret'] = webhook_secret
+        return out
+
+    def update_token(self, user_id, identifier, data):
+        self.user(user_id)
+        with self.db() as c:
+            existing = c.execute('SELECT * FROM tokens WHERE id=? AND user_id=?', (identifier, user_id)).fetchone()
+        if not existing:
+            raise ChatError('令牌不存在。', 404)
+        if existing['revoked']:
+            raise ChatError('已撤销的令牌不能修改权限。', 409)
+        cur = self.token_view(existing)
+        name = data.get('name', cur['name'])
+        ids = data.get('agent_ids', cur['agent_ids'])
+        scopes = data.get('scopes', cur['scopes'])
+        approval_policy = data.get('approval_policy', cur['approval_policy'])
+        daily_quota = data.get('daily_quota', cur['daily_quota'])
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60:
+            raise ChatError('令牌名称应为 1–60 个字符。')
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or any(not isinstance(x, str) for x in ids):
+            raise ChatError('请明确选择至少一个智能体。')
+        if not isinstance(scopes, list) or not scopes or any(s not in SCOPES for s in scopes):
+            raise ChatError('令牌权限无效。')
+        if approval_policy not in APPROVAL_POLICIES:
+            raise ChatError('令牌审批策略无效。')
+        if type(daily_quota) is not int or not 0 <= daily_quota <= 5000:
+            raise ChatError('每日调用配额需为 0–5000 的整数。')
+        norm_ids = sorted(set(ids))
+        for aid in norm_ids:
+            self.agent(user_id, aid)
+        raw_grants = data['grants'] if 'grants' in data else cur['grants']
+        grants = _normalize_grants(norm_ids, raw_grants)
+        callback_url = self._validate_callback_url(data['callback_url'], getattr(self.p, 'BASE', '')) if 'callback_url' in data else (existing['callback_url'] or None)
+        webhook_secret = existing['webhook_secret']
+        new_secret = None
+        if callback_url and not webhook_secret:
+            webhook_secret = new_secret = 'whsec_' + secrets.token_urlsafe(24)
+        elif not callback_url:
+            webhook_secret = None
+        with self.db() as c:
+            c.execute('''UPDATE tokens SET name=?,agent_ids=?,scopes=?,grants=?,approval_policy=?,
+                         daily_quota=?,callback_url=?,webhook_secret=? WHERE id=? AND user_id=? AND revoked=0''',
+                      (name.strip(), json.dumps(norm_ids), json.dumps(sorted(set(scopes))),
+                       json.dumps(grants, ensure_ascii=False), approval_policy, daily_quota,
+                       callback_url, webhook_secret, identifier, user_id))
+            row = c.execute('SELECT * FROM tokens WHERE id=?', (identifier,)).fetchone()
+        out = {'record': self.token_view(row)}
+        if new_secret:
+            out['webhook_secret'] = new_secret
+        return out
 
     def revoke_token(self, user_id, identifier):
         self.user(user_id)
+        now = int(time.time())
         with self.db() as c:
-            if c.execute('UPDATE tokens SET revoked=1 WHERE id=? AND user_id=?', (identifier, user_id)).rowcount != 1:
+            c.execute('BEGIN IMMEDIATE')
+            row = c.execute('SELECT revoked,expires_at FROM tokens WHERE id=? AND user_id=?', (identifier, user_id)).fetchone()
+            if not row:
                 raise ChatError('令牌不存在。', 404)
-        return {'ok': True}
+            if row['revoked'] or row['expires_at'] <= now:
+                c.execute('DELETE FROM tokens WHERE id=? AND user_id=?', (identifier, user_id))
+                c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='oauth_refresh_tokens'")
+                if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oauth_refresh_tokens'").fetchone():
+                    c.execute('DELETE FROM oauth_refresh_tokens WHERE token_id=?', (identifier,))
+                c.execute('DELETE FROM pa_token_usage WHERE token_id=?', (identifier,))
+                return {'ok': True, 'deleted': True}
+            c.execute('UPDATE tokens SET revoked=1,previous_digest=NULL,previous_until=NULL WHERE id=? AND user_id=?', (identifier, user_id))
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='oauth_refresh_tokens'").fetchone():
+                c.execute('DELETE FROM oauth_refresh_tokens WHERE token_id=?', (identifier,))
+        return {'ok': True, 'deleted': False}
 
     def authenticate(self, token, scope):
         if not isinstance(token, str) or not re.fullmatch(r'anet_[A-Za-z0-9_-]{43}', token):
             raise ChatError('需要有效的 API 令牌。', 401)
+        now = int(time.time())
+        tok_hash = hashlib.sha256(token.encode()).hexdigest()
         with self.db() as c:
-            r = c.execute('SELECT * FROM tokens WHERE digest=? AND revoked=0 AND expires_at>?', (hashlib.sha256(token.encode()).hexdigest(), int(time.time()))).fetchone()
+            r = c.execute(
+                'SELECT * FROM tokens WHERE (digest=? OR (previous_digest=? AND previous_until>?)) AND revoked=0 AND expires_at>?',
+                (tok_hash, tok_hash, now, now),
+            ).fetchone()
             if not r:
                 raise ChatError('令牌无效、已到期或已撤销。', 401)
             principal = self.token_view(r) | {'user_id': r['user_id']}
-            if scope not in principal['scopes']:
+            if not _scope_allows(principal['scopes'], scope):
                 raise ChatError('此令牌缺少所需权限。', 403)
             self.user(r['user_id'])
-            c.execute('UPDATE tokens SET last_used_at=? WHERE id=?', (int(time.time()), r['id']))
+            c.execute('UPDATE tokens SET last_used_at=? WHERE id=?', (now, r['id']))
         return principal
 
     def create_conversation(self, user_id, data, principal=None):
-        a, _ = self.agent(user_id, data.get('agent_id'), principal, ready=True)
-        title = data.get('title') or a['name']
-        if not isinstance(title, str) or len(title) > 100:
+        mode = data.get('mode') or 'quick'
+        if mode not in ('quick', 'long'):
+            raise ChatError('对话模式只能为 quick 或 long。')
+        a, a_view = self.agent(user_id, data.get('agent_id'), principal, ready=True)
+        if principal:
+            self.resolve_agent_grant(user_id, a['id'], principal, mode=mode, ready=True)
+        raw_title = data.get('title')
+        if raw_title is not None and (not isinstance(raw_title, str) or len(raw_title.strip()) > 100):
             raise ChatError('对话标题最长 100 个字符。')
+        title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else '新对话'
+        req_wd_path = data.get('work_dir_path') or None
+        req_ws_id = data.get('workspace') or None
+        req_ws_lbl = data.get('workspace_label') or None
+        req_resume_sid = data.get('resume_session_id') or None
+        req_resume_title = data.get('resume_session_title') or None
+        if (req_wd_path or req_resume_sid) and not a_view.get('is_owner'):
+            raise ChatError('仅智能体所属人可指定本机目录或接力本地历史会话。', 403)
+        if req_wd_path is not None and (not isinstance(req_wd_path, str) or len(req_wd_path.strip()) > 320 or '\x00' in req_wd_path):
+            raise ChatError('工作目录路径无效。')
+        if req_ws_id is not None and (not isinstance(req_ws_id, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,48}', req_ws_id)):
+            raise ChatError('所选工作目录标识无效。')
+        if req_ws_lbl is not None and (not isinstance(req_ws_lbl, str) or len(req_ws_lbl.strip()) > 80):
+            req_ws_lbl = str(req_ws_lbl)[:80]
+        if req_resume_sid is not None and (not isinstance(req_resume_sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', req_resume_sid)):
+            raise ChatError('历史会话标识格式无效。')
+        if req_resume_title is not None and isinstance(req_resume_title, str):
+            req_resume_title = req_resume_title.strip()[:80]
+            if title == '新对话' and req_resume_title:
+                title = ('接力 · ' + req_resume_title)[:40]
+        else:
+            req_resume_title = None
+        cb_url = None
+        wh_sec = None
+        if data.get('callback_url'):
+            cb_url = self._validate_callback_url(data.get('callback_url'), getattr(self.p, 'BASE', ''))
+            wh_sec = (principal or {}).get('webhook_secret') or ('whsec_' + secrets.token_urlsafe(24))
+        elif principal and principal.get('callback_url'):
+            cb_url = principal['callback_url']
+            with self.db() as c:
+                trow = c.execute('SELECT webhook_secret FROM tokens WHERE id=?', (principal['id'],)).fetchone()
+                wh_sec = trow['webhook_secret'] if trow else None
+        caller_tid = principal['id'] if principal else None
+        caller_lbl = (principal.get('client_name') or principal.get('name'))[:60] if principal else None
         identifier, now = uuid.uuid4().hex, int(time.time())
         with self.db() as c:
             c.execute('BEGIN IMMEDIATE')
             if c.execute('SELECT COUNT(*) FROM conversations WHERE user_id=?', (user_id,)).fetchone()[0] >= 1000:
                 raise ChatError('对话数量已达到上限。', 409)
-            c.execute('INSERT INTO conversations(id,user_id,agent_id,title,state,task_id,source_aid,created_at,updated_at,target_aid) VALUES(?,?,?,?,?,?,?,?,?,?)', (identifier, user_id, a['id'], title, 'idle', None, None, now, now, a['aid']))
+            c.execute('''INSERT INTO conversations(
+                id,user_id,agent_id,title,state,task_id,source_aid,created_at,updated_at,target_aid,
+                mode,caller_token_id,caller_label,callback_url,webhook_secret,
+                work_dir_path,workspace_id,workspace_label,resumed_session_id,resumed_session_title
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''', (
+                identifier, user_id, a['id'], title, 'idle', None, None, now, now, a['aid'],
+                mode, caller_tid, caller_lbl, cb_url, wh_sec,
+                req_wd_path.strip() if req_wd_path else None, req_ws_id, req_ws_lbl, req_resume_sid, req_resume_title,
+            ))
         return self.conversation(user_id, identifier, principal, refresh=False)
+
+    def rename_conversation(self, user_id, identifier, data, principal=None):
+        self.user(user_id)
+        raw_title = data.get('title')
+        if not isinstance(raw_title, str) or not 1 <= len(raw_title.strip()) <= 100:
+            raise ChatError('对话标题应为 1–100 个字符。')
+        title = raw_title.strip()
+        with self.db() as c:
+            row = c.execute('SELECT agent_id FROM conversations WHERE id=? AND user_id=?', (identifier, user_id)).fetchone()
+            if not row:
+                raise ChatError('对话不存在。', 404)
+            if principal and row['agent_id'] not in principal['agent_ids']:
+                raise ChatError('此令牌没有该对话的权限。', 403)
+            c.execute('UPDATE conversations SET title=? WHERE id=? AND user_id=?', (title, identifier, user_id))
+        return {'ok': True, 'id': identifier, 'title': title}
+
+    def delete_conversation(self, user_id, identifier, principal=None):
+        self.user(user_id)
+        with self.db() as c:
+            row = c.execute('SELECT * FROM conversations WHERE id=? AND user_id=?', (identifier, user_id)).fetchone()
+        if not row:
+            raise ChatError('对话不存在。', 404)
+        if principal and row['agent_id'] not in principal['agent_ids']:
+            raise ChatError('此令牌没有该对话的权限。', 403)
+        if row['task_id'] and row['state'] in ('submitted', 'working', 'running'):
+            try:
+                node = self.node_factory(self.p, user_id)
+                if hasattr(node, 'cancel'):
+                    node.cancel(row['task_id'])
+                else:
+                    node.message(row['task_id'], json.dumps({'taskd': 'cancel', 'protocol': 'taskd/1'}))
+            except Exception:
+                pass
+        with self.db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            c.execute('DELETE FROM messages WHERE conversation_id=?', (identifier,))
+            c.execute('DELETE FROM conversations WHERE id=? AND user_id=?', (identifier, user_id))
+        self._clear_dispatch_steps(identifier)
+        self._notify(identifier)
+        conv_files = self.files_dir / identifier
+        if conv_files.exists():
+            shutil.rmtree(conv_files, ignore_errors=True)
+        return {'ok': True, 'deleted': True, 'id': identifier}
+
+    def browse_agent_fs(self, user_id, agent_id, data, principal=None):
+        a_row, a_view = self.agent(user_id, agent_id, principal)
+        if not a_view.get('is_owner'):
+            raise ChatError('仅智能体所属人可浏览设备目录与本地历史会话。', 403)
+        req_path = data.get('path')
+        if req_path is not None and (not isinstance(req_path, str) or len(req_path) > 320 or '\x00' in req_path):
+            raise ChatError('目录路径格式无效。')
+        req_path = req_path.strip() if isinstance(req_path, str) and req_path.strip() else None
+        caps = a_view.get('capabilities') if isinstance(a_view.get('capabilities'), dict) else {}
+        rt = a_view.get('runtime') if isinstance(a_view.get('runtime'), dict) else {}
+        def_wd = rt.get('work_dir') or ''
+        workspaces = caps.get('workspaces') or []
+        if caps.get('fs_explorer') and a_view.get('receive_ready') and a_row.get('aid'):
+            try:
+                node = self.node_factory(self.p, user_id)
+                node.ensure()
+                probe_payload = json.dumps({'taskd': 'fs_browse', 'protocol': 'taskd/1', 'path': req_path}, ensure_ascii=False)
+                tid = node.delegate(a_row['aid'], probe_payload)
+                if isinstance(tid, str) and re.fullmatch(r'ix_[a-f0-9]{16,64}', tid):
+                    deadline = time.monotonic() + 4.5
+                    while time.monotonic() < deadline:
+                        th = node.thread(tid) or {}
+                        native_th = th.get('interaction_id') == tid and th.get('peer') == a_row['aid'] and th.get('role') == 'outbound'
+                        for m in reversed(th.get('messages') or []):
+                            if m.get('from') != a_row['aid'] and not (native_th and m.get('from') == 'them'):
+                                continue
+                            body = m.get('body') or m.get('text') or ''
+                            if not isinstance(body, str) or 'anet_fs' not in body:
+                                continue
+                            raw_json = body.rpartition('\n\nTASKD ')[0].strip() if '\n\nTASKD ' in body else body.strip()
+                            parsed = json.loads(raw_json)
+                            if isinstance(parsed, dict) and parsed.get('anet_fs') == 1:
+                                if parsed.get('ok') is False:
+                                    raise ChatError(parsed.get('error') or '无法访问该目录。', 422)
+                                return parsed
+                        if th.get('state') in TERMINAL:
+                            break
+                        time.sleep(0.18)
+            except ChatError:
+                raise
+            except Exception:
+                pass
+        return _virtual_browse_tree(req_path, def_wd, workspaces)
 
     def owned(self, user_id, identifier, principal=None):
         with self.db() as c:
@@ -491,7 +1086,12 @@ class Service:
                 self.agent(user_id, row['agent_id'], principal)
                 out.append({k: row[k] for k in ('id', 'agent_id', 'title', 'state', 'created_at', 'updated_at')}
                            | {'queued_count': q_counts.get(row['id'], 0),
-                              'session_active': bool(row.get('peer_session_id'))})
+                              'session_active': bool(row.get('peer_session_id')),
+                              'work_dir_path': row.get('work_dir_path'),
+                              'workspace': row.get('workspace_id'),
+                              'workspace_label': row.get('workspace_label'),
+                              'resumed_session_id': row.get('resumed_session_id'),
+                              'resumed_session_title': row.get('resumed_session_title')})
             except ChatError:
                 continue
         return {'conversations': out}
@@ -527,7 +1127,7 @@ class Service:
                             session_stats['output_tokens'] += u.get('output_tokens', 0)
                     if r['task_id'] == row['task_id']:
                         progress = pv
-                        trace_keys = ('steps', 'elapsed_s', 'session_reused', 'usage', 'activity', 'model', 'reasoning_effort', 'auto_effort', 'profile', 'profile_name', 'harness')
+                        trace_keys = ('steps', 'elapsed_s', 'session_reused', 'usage', 'activity', 'model', 'reasoning_effort', 'auto_effort', 'profile', 'profile_name', 'harness', 'workspace', 'workspace_name')
                         if any(k in pv for k in trace_keys):
                             last_trace = {k: pv[k] for k in trace_keys if k in pv}
                     continue
@@ -569,7 +1169,14 @@ class Service:
         if session_stats['input_tokens'] > 0:
             session_stats['cache_hit_pct'] = round(session_stats['cached_input_tokens'] * 100 / session_stats['input_tokens'], 1)
         return ({k: row[k] for k in ('id', 'agent_id', 'title', 'state', 'created_at', 'updated_at')}
-                | {'messages': messages, 'queued_messages': queued_messages, 'progress': progress,
+                | {'mode': row.get('mode') or 'quick', 'task_id': row.get('task_id'),
+                   'caller_label': row.get('caller_label'),
+                   'work_dir_path': row.get('work_dir_path'),
+                   'workspace': row.get('workspace_id'),
+                   'workspace_label': row.get('workspace_label'),
+                   'resumed_session_id': row.get('resumed_session_id'),
+                   'resumed_session_title': row.get('resumed_session_title'),
+                   'messages': messages, 'queued_messages': queued_messages, 'progress': progress,
                    'last_trace': last_trace, 'session_stats': session_stats if session_stats['turns'] else None,
                    'response_available': response_available,
                    'can_cancel': can_cancel, 'session_active': bool(row.get('peer_session_id')),
@@ -577,6 +1184,9 @@ class Service:
 
     def send(self, user_id, identifier, data, principal=None):
         conversation = self.owned(user_id, identifier, principal)
+        mode = data.get('mode') or conversation.get('mode') or 'quick'
+        if mode not in ('quick', 'long'):
+            raise ChatError('任务模式只能为 quick 或 long。')
         raw_text, key = data.get('text'), data.get('idempotency_key')
         validated_atts = _validate_incoming_attachments(data.get('attachments'))
         if validated_atts and (not isinstance(raw_text, str) or not raw_text.strip()):
@@ -588,22 +1198,93 @@ class Service:
         req_model = data.get('model') or None
         req_effort = data.get('reasoning_effort') or None
         req_profile = data.get('profile') or None
+        req_workspace = data.get('workspace') or None
+        req_work_dir_path = data.get('work_dir_path') or None
+        req_workspace_label = data.get('workspace_label') or None
+        req_resume_sid = data.get('resume_session_id') or None
+        req_resume_title = data.get('resume_session_title') or None
         if req_model is not None and (not isinstance(req_model, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,64}', req_model)):
             raise ChatError('所选模型标识无效。')
         if req_effort is not None and req_effort not in ('auto', 'low', 'medium', 'high', 'xhigh', 'max'):
             raise ChatError('所选推理强度无效。')
         if req_profile is not None and (not isinstance(req_profile, str) or not re.fullmatch(r'[a-z0-9][a-z0-9_-]{1,39}', req_profile)):
             raise ChatError('所选角色标识无效。')
+        if req_workspace is not None and (not isinstance(req_workspace, str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,48}', req_workspace)):
+            raise ChatError('所选工作目录标识无效。')
+        if req_work_dir_path is not None:
+            if not isinstance(req_work_dir_path, str) or not 1 <= len(req_work_dir_path.strip()) <= 320 or '\x00' in req_work_dir_path:
+                raise ChatError('所选工作目录路径无效。')
+            req_work_dir_path = req_work_dir_path.strip()
+        if req_workspace_label is not None:
+            req_workspace_label = str(req_workspace_label).strip()[:80] or None
+        if req_resume_sid is not None and (not isinstance(req_resume_sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,64}', req_resume_sid)):
+            raise ChatError('历史会话标识格式无效。')
+        if req_resume_title is not None:
+            req_resume_title = str(req_resume_title).strip()[:80] or None
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 12000:
             raise ChatError('消息应为 1–12000 个字符。')
         if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}', key):
             raise ChatError('请为每条消息提供唯一的 idempotency_key。')
         att_sig = '|'.join(f'{a["name"]}:{a["bytes"]}' for a in validated_atts)
-        digest = hashlib.sha256((text + ('\n' + att_sig if att_sig else '')).encode()).hexdigest()
-        meta_dict = {k: v for k, v in (('model', req_model), ('reasoning_effort', req_effort), ('profile', req_profile)) if v}
+        eff_wd_path = req_work_dir_path if req_work_dir_path is not None else (conversation.get('work_dir_path') or None)
+        eff_ws_id = req_workspace if req_workspace is not None else (conversation.get('workspace_id') or None)
+        eff_resume_sid = req_resume_sid if req_resume_sid is not None else (
+            conversation.get('resumed_session_id') if not conversation.get('peer_session_id') else None
+        )
+        meta_dict = {
+            k: v for k, v in (
+                ('model', req_model),
+                ('reasoning_effort', req_effort),
+                ('profile', req_profile),
+                ('workspace', eff_ws_id),
+                ('work_dir_path', eff_wd_path),
+                ('resume_session_id', eff_resume_sid),
+            ) if v
+        }
+        if mode == 'long':
+            meta_dict['mode'] = 'long'
+            raw_spec = data.get('taskd_spec')
+            if isinstance(raw_spec, dict):
+                acc = [str(x).strip()[:500] for x in (raw_spec.get('acceptance') or []) if str(x).strip()][:20]
+                cons = [str(x).strip()[:500] for x in (raw_spec.get('constraints') or []) if str(x).strip()][:20]
+                try:
+                    max_hours = max(0.25, min(float(raw_spec.get('max_hours') or 12), 72.0))
+                except (TypeError, ValueError):
+                    max_hours = 12.0
+                try:
+                    max_steps = max(1, min(int(raw_spec.get('max_steps') or 40), 200))
+                except (TypeError, ValueError):
+                    max_steps = 40
+                orch = raw_spec.get('orchestration') if raw_spec.get('orchestration') in ('auto', 'native', 'planned') else 'auto'
+                res_kind = raw_spec.get('resource') if raw_spec.get('resource') in ('auto', 'background', 'desktop') else 'auto'
+                meta_dict['taskd_spec'] = {
+                    'acceptance': acc or ['交付满足以下目标的结果：' + text.strip()[:200]],
+                    'constraints': cons,
+                    'max_hours': max_hours,
+                    'max_steps': max_steps,
+                    'orchestration': orch,
+                    'resource': res_kind,
+                }
+        spec_sig = json.dumps(meta_dict.get('taskd_spec'), sort_keys=True, ensure_ascii=False) if meta_dict.get('taskd_spec') else ''
+        digest = hashlib.sha256((text + ('\n' + att_sig if att_sig else '') + ('\n' + spec_sig if spec_sig else '')).encode()).hexdigest()
+        agent_display_name = ''
         def _check_agent_models():
-            _, a_view = self.agent(user_id, conversation['agent_id'], principal, ready=True)
+            nonlocal req_profile, agent_display_name
+            a_row_chk, a_view, effective_profile, _, _ = self.resolve_agent_grant(
+                user_id, conversation['agent_id'], principal, mode=mode, req_profile=req_profile, ready=True
+            )
+            agent_display_name = a_row_chk.get('name') or ''
+            if (req_work_dir_path or req_resume_sid) and not a_view.get('is_owner'):
+                raise ChatError('仅智能体所属人可指定本机目录或接力本地历史会话。', 403)
+            req_profile = effective_profile
+            if req_profile:
+                meta_dict['profile'] = req_profile
             caps = a_view.get('capabilities') or {}
+            if mode == 'long' and isinstance(meta_dict.get('taskd_spec'), dict):
+                if caps.get('max_hours'):
+                    meta_dict['taskd_spec']['max_hours'] = min(meta_dict['taskd_spec']['max_hours'], float(caps['max_hours']))
+                if caps.get('max_steps'):
+                    meta_dict['taskd_spec']['max_steps'] = min(meta_dict['taskd_spec']['max_steps'], int(caps['max_steps']))
             profiles = caps.get('profiles') or []
             if req_profile and profiles:
                 matched = next((p for p in profiles if isinstance(p, dict) and p.get('id') == req_profile), None)
@@ -618,6 +1299,22 @@ class Service:
                 avail = (c_models.get('available') if isinstance(c_models, dict) else None) or []
             if req_model and avail and req_model not in {m.get('id') for m in avail if isinstance(m, dict)}:
                 raise ChatError('对端智能体当前不支持该模型。', 422)
+            workspaces = caps.get('workspaces') or []
+            if req_workspace and req_workspace != 'custom' and workspaces:
+                if req_workspace not in {w.get('id') for w in workspaces if isinstance(w, dict)}:
+                    raise ChatError('对端设备当前不存在或未开放该工作目录。', 422)
+        def _consume_token_quota(conn):
+            if not principal:
+                return
+            quota = principal.get('daily_quota')
+            if isinstance(quota, int) and quota > 0:
+                day = time.strftime('%Y-%m-%d', time.gmtime())
+                used_row = conn.execute('SELECT calls FROM pa_token_usage WHERE token_id=? AND day=?', (principal['id'], day)).fetchone()
+                used = used_row['calls'] if used_row else 0
+                if used >= quota:
+                    raise ChatError(f'此令牌今日调用配额（{quota} 次）已用完，请明日再试或在门户调整配额。', 429)
+                conn.execute('INSERT INTO pa_token_usage(token_id,day,calls) VALUES(?,?,1) ON CONFLICT(token_id,day) DO UPDATE SET calls=calls+1',
+                             (principal['id'], day))
         queued_now = False
         with self.db() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -626,18 +1323,23 @@ class Service:
                 if old['payload_sha256'] != digest:
                     raise ChatError('同一请求编号不能用于不同消息。', 409)
                 return {'id': old['id'], 'state': old['state'], 'queued': old['state'] == 'queued', 'idempotent_replay': True}
-            current = c.execute('SELECT state FROM conversations WHERE id=?', (identifier,)).fetchone()[0]
+            conv_row_cur = c.execute('SELECT state,title,work_dir_path,workspace_id,workspace_label,resumed_session_id,resumed_session_title FROM conversations WHERE id=?', (identifier,)).fetchone()
+            current = conv_row_cur['state']
+            cur_title = (conv_row_cur['title'] or '').strip()
             if current in ACTIVE:
                 if allow_queue and current in QUEUEABLE:
                     q_count = c.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=? AND role='user' AND state='queued'", (identifier,)).fetchone()[0]
                     if q_count >= MAX_QUEUED:
                         raise ChatError('队列中最多保留 %d 条待发消息，请稍后再试。' % MAX_QUEUED, 422)
                     _check_agent_models()
+                    _consume_token_quota(c)
                     mid, now = uuid.uuid4().hex, int(time.time())
                     if validated_atts:
                         meta_dict['attachments'] = self._store_message_files(identifier, mid, validated_atts)
                     meta_json = json.dumps(meta_dict, ensure_ascii=False) if meta_dict else None
                     c.execute('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)', (mid, identifier, 'user', text, 'queued', key, digest, None, None, meta_json, now))
+                    if not cur_title or cur_title in ('新对话', agent_display_name):
+                        c.execute('UPDATE conversations SET title=? WHERE id=?', (_auto_title(text, '新对话'), identifier))
                     queued_now = True
                 else:
                     raise ChatError('上一条消息仍在处理中或结果待确认，请先查询原对话。', 422)
@@ -645,12 +1347,22 @@ class Service:
                 if c.execute("SELECT COUNT(*) FROM conversations WHERE user_id=? AND state IN ('sending','submitted','working','running')", (user_id,)).fetchone()[0] >= 3:
                     raise ChatError('已有三个对话正在执行，请等待其中一个完成。', 422)
                 _check_agent_models()
+                _consume_token_quota(c)
                 mid, now = uuid.uuid4().hex, int(time.time())
                 if validated_atts:
                     meta_dict['attachments'] = self._store_message_files(identifier, mid, validated_atts)
                 meta_json = json.dumps(meta_dict, ensure_ascii=False) if meta_dict else None
                 c.execute('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)', (mid, identifier, 'user', text, 'sending', key, digest, None, None, meta_json, now))
-                c.execute("UPDATE conversations SET state='sending',updated_at=?,active_message_id=? WHERE id=?", (now, mid, identifier))
+                next_title = _auto_title(text, '新对话') if (not cur_title or cur_title in ('新对话', agent_display_name)) else cur_title
+                next_wd = req_work_dir_path if req_work_dir_path is not None else conv_row_cur['work_dir_path']
+                next_ws = req_workspace if req_workspace is not None else conv_row_cur['workspace_id']
+                next_wsl = req_workspace_label if req_workspace_label is not None else conv_row_cur['workspace_label']
+                next_rsid = req_resume_sid if req_resume_sid is not None else conv_row_cur['resumed_session_id']
+                next_rtitle = req_resume_title if req_resume_title is not None else conv_row_cur['resumed_session_title']
+                c.execute(
+                    "UPDATE conversations SET state='sending',title=?,mode=?,updated_at=?,active_message_id=?,work_dir_path=?,workspace_id=?,workspace_label=?,resumed_session_id=?,resumed_session_title=? WHERE id=?",
+                    (next_title, mode, now, mid, next_wd, next_ws, next_wsl, next_rsid, next_rtitle, identifier),
+                )
         if queued_now:
             self._notify(identifier)
             return {'id': mid, 'state': 'queued', 'queued': True, 'idempotent_replay': False}
@@ -714,12 +1426,14 @@ class Service:
         try:
             row = self.owned(user_id, identifier, principal)
             agent, _ = self.agent(user_id, row['agent_id'], principal, ready=True)
+            live_principal = principal
             if principal:
-                # Revocation after queueing stops a call that has not been invoked.
+                # Revocation or grant narrowing after queueing stops a call that has not been invoked.
                 with self.db() as c:
-                    token = c.execute('SELECT revoked,expires_at FROM tokens WHERE id=?', (principal['id'],)).fetchone()
+                    token = c.execute('SELECT * FROM tokens WHERE id=?', (principal['id'],)).fetchone()
                     if not token or token['revoked'] or token['expires_at'] <= time.time():
                         raise ChatError('令牌已失效。', 401)
+                    live_principal = self.token_view(token) | {'user_id': user_id}
             node = self.node_factory(self.p, user_id)
             self._record_dispatch_step(identifier, 'session', '正在核验发起端节点身份与中继连接')
             source = node.ensure()
@@ -740,15 +1454,6 @@ class Service:
                 thread = node.thread(row['task_id'])
             else:
                 thread = {}
-            # Identity startup/network inspection can take time. Recheck the
-            # caller and agent immediately before the irreversible invocation.
-            self.owned(user_id, identifier, principal)
-            self.agent(user_id, row['agent_id'], principal, ready=True)
-            if principal:
-                with self.db() as c:
-                    token = c.execute('SELECT revoked,expires_at FROM tokens WHERE id=?', (principal['id'],)).fetchone()
-                    if not token or token['revoked'] or token['expires_at'] <= time.time():
-                        raise ChatError('令牌已失效。', 401)
             msg_opts = {}
             parsed_meta = {}
             try:
@@ -760,8 +1465,29 @@ class Service:
                         msg_opts['reasoning_effort'] = parsed_meta['reasoning_effort']
                     if parsed_meta.get('profile'):
                         msg_opts['profile'] = parsed_meta['profile']
+                    if parsed_meta.get('workspace'):
+                        msg_opts['workspace'] = parsed_meta['workspace']
+                    if parsed_meta.get('work_dir_path'):
+                        msg_opts['work_dir_path'] = parsed_meta['work_dir_path']
+                    if parsed_meta.get('resume_session_id') and not row.get('peer_session_id'):
+                        msg_opts['resume_session_id'] = parsed_meta['resume_session_id']
             except ValueError:
                 parsed_meta = {}
+            msg_mode = parsed_meta.get('mode') or row.get('mode') or 'quick'
+            # Identity startup/network inspection can take time. Recheck the
+            # caller, agent, and narrowed profile/mode grants right before the irreversible invocation.
+            if principal:
+                with self.db() as c:
+                    token = c.execute('SELECT * FROM tokens WHERE id=?', (principal['id'],)).fetchone()
+                    if not token or token['revoked'] or token['expires_at'] <= time.time():
+                        raise ChatError('令牌已失效。', 401)
+                    live_principal = self.token_view(token) | {'user_id': user_id}
+            self.owned(user_id, identifier, live_principal)
+            _, _, eff_prof, _, _ = self.resolve_agent_grant(
+                user_id, row['agent_id'], live_principal, mode=msg_mode, req_profile=msg_opts.get('profile'), ready=True
+            )
+            if eff_prof:
+                msg_opts['profile'] = eff_prof
             mcp_files = self._load_mcp_files(identifier, message_id, parsed_meta)
             def _delegate_call(aid, text_payload):
                 self._record_dispatch_step(
@@ -775,17 +1501,53 @@ class Service:
                         return node.delegate(aid, text_payload)
                 return node.delegate(aid, text_payload)
             prev_profile = None
+            prev_workspace = None
+            prev_work_dir = None
             if prev_user and prev_user['metadata']:
                 try:
-                    prev_profile = (json.loads(prev_user['metadata']) or {}).get('profile')
+                    prev_meta_obj = json.loads(prev_user['metadata']) or {}
+                    prev_profile = prev_meta_obj.get('profile')
+                    prev_workspace = prev_meta_obj.get('workspace')
+                    prev_work_dir = prev_meta_obj.get('work_dir_path')
                 except ValueError:
                     prev_profile = None
+                    prev_workspace = None
+                    prev_work_dir = None
             same_profile = (prev_profile or '') == (msg_opts.get('profile') or '')
+            same_workspace = (prev_workspace or '') == (msg_opts.get('workspace') or '') and (prev_work_dir or '') == (msg_opts.get('work_dir_path') or '')
             if row['task_id'] and thread.get('state') in ('input-required', 'auth-required'):
                 attempted = True
                 node.message(row['task_id'], message['text'])
                 task = row['task_id']
-            elif same_profile and row.get('peer_session_id') and SESSION_REF_RE.fullmatch(row['peer_session_id']):
+            elif msg_mode == 'long' and isinstance(parsed_meta.get('taskd_spec'), dict):
+                spec = parsed_meta['taskd_spec']
+                caller_tag = row.get('caller_label') or (live_principal.get('name') if live_principal else None) or '门户会话'
+                goal_prefix = f'[Agent Space · {caller_tag} 委派长任务]\n'
+                if msg_opts.get('profile'):
+                    goal_prefix += f'[请求执行角色画像: {msg_opts["profile"]}]\n'
+                long_envelope = {
+                    'taskd': 'submit',
+                    'protocol': 'taskd/1',
+                    'ref': identifier,
+                    'goal': goal_prefix + message['text'],
+                    'acceptance': spec.get('acceptance') or ['交付满足以下目标的结果：' + message['text'][:200]],
+                    'constraints': spec.get('constraints') or [],
+                    'orchestration': spec.get('orchestration', 'auto'),
+                    'resource': spec.get('resource', 'auto'),
+                    'budget': {
+                        'max_steps': int(spec.get('max_steps') or 40),
+                        'max_hours': float(spec.get('max_hours') or 12),
+                        'step_timeout_min': 30,
+                    },
+                }
+                if msg_opts:
+                    long_envelope.update(msg_opts)
+                payload = json.dumps(long_envelope, ensure_ascii=False)
+                if len(payload.encode('utf-8')) > 60000:
+                    raise ChatError('长任务说明过长，请精简后发送。', 422)
+                attempted = True
+                task = _delegate_call(agent['aid'], payload)
+            elif same_profile and same_workspace and row.get('peer_session_id') and SESSION_REF_RE.fullmatch(row['peer_session_id']):
                 payload = ('来自用户的直接对话（延续已建立会话）。请直接回答最新用户消息。\n'
                            + json.dumps({'conversation_id': identifier, 'session_ref': row['peer_session_id'],
                                          'message': message['text'], **msg_opts}, ensure_ascii=False))
@@ -820,6 +1582,7 @@ class Service:
                 note = error.message if isinstance(error, ChatError) and not attempted else ('发送结果待确认，请查询原请求，勿重复发送。' if attempted else '发送前准备未完成，请检查设备连接后重试。')
                 c.execute('INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?)', (uuid.uuid4().hex, identifier, 'system', note, state, None, None, None, None, None, int(time.time())))
             self._notify(identifier)
+            self._emit_state_change(user_id, identifier, state)
 
     def refresh(self, user_id, identifier, principal=None):
         row = self.owned(user_id, identifier, principal)
@@ -936,7 +1699,10 @@ class Service:
                 if state in ('canceled', 'cancelled'):
                     c.execute("UPDATE messages SET state='canceled',text='任务已按请求停止。' WHERE conversation_id=? AND task_id=? AND role='system' AND state='canceling'", (identifier, row['task_id']))
                 completed_now = (state == 'completed')
+                state_changed = (state != row['state'])
             self._notify(identifier)
+            if state_changed:
+                self._emit_state_change(user_id, identifier, state)
         except Exception:
             # Polling failure is not permission to resend a message.
             pass

@@ -696,6 +696,75 @@ class ExperienceTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_multi_workspace_privacy_validation_and_session_boundary(self):
+        import server as portal_server
+
+        raw_caps = {
+            'protocol': 'taskd/1',
+            'workspaces': [
+                {'id': 'ws-main', 'name': 'agent-space', 'is_default': True, 'path_hint': 'D:\\Projects\\agent-space'},
+                {'id': 'ws-eps', 'name': 'EPSMCP', 'is_default': False, 'auto_discovered': True, 'path_hint': 'D:\\Projects\\EPSMCP'},
+            ],
+        }
+        owner_caps = portal_server.long_task_caps(raw_caps, is_owner=True)
+        visitor_caps = portal_server.long_task_caps(raw_caps, is_owner=False)
+        self.assertEqual(owner_caps['workspaces'][0].get('path_hint'), 'D:\\Projects\\agent-space')
+        self.assertNotIn('path_hint', visitor_caps['workspaces'][0])
+
+        class WsPortal(fixtures.Portal):
+            def agent_view(self, *args, **kwargs):
+                v = super().agent_view(*args, **kwargs)
+                if v['id'] == 'a1':
+                    v['capabilities'] = owner_caps
+                return v
+
+        ws_root = self.root / 'ws_portal'
+        ws_root.mkdir()
+        portal = WsPortal(ws_root)
+        queued_jobs = []
+        service = Service(portal, fixtures.Node, spawn=lambda fn, *args: queued_jobs.append((fn, args)))
+
+        agents = service.agents('u1')['agents']
+        a1 = next(a for a in agents if a['id'] == 'a1')
+        self.assertEqual([w['id'] for w in a1['workspaces']], ['ws-main', 'ws-eps'])
+
+        cid = service.create_conversation('u1', {'agent_id': 'a1'})['id']
+        # Unknown workspace id must fail with 422
+        with self.assertRaises(ChatError) as ctx:
+            service.send('u1', cid, {'text': 'hi', 'workspace': 'nonexistent', 'idempotency_key': str(uuid.uuid4())})
+        self.assertEqual(ctx.exception.status, 422)
+
+        # Turn 1 in ws-main
+        fixtures.Node.sends.clear()
+        service.send('u1', cid, {'text': 'turn1 in main', 'workspace': 'ws-main', 'idempotency_key': str(uuid.uuid4())})
+        fn, args = queued_jobs.pop(0)
+        fn(*args)
+        t1_aid, raw_msg1, t1 = fixtures.Node.sends[-1]
+        body1 = json.loads(raw_msg1.split('\n', 1)[1])
+        self.assertEqual(body1['workspace'], 'ws-main')
+        trace_hdr = json.dumps({
+            'protocol': 'taskd/1', 'task': t1, 'state': 'running',
+            'session_ref': 'sess_0123456789abcdef01234567', 'session_reused': True,
+            'workspace': 'ws-main', 'workspace_name': 'agent-space',
+            'elapsed_s': 1.2, 'steps': [],
+        })
+        fixtures.Node.threads[t1] = {
+            'state': 'completed',
+            'messages': [{'msg_id': 'r-ws1', 'from': t1_aid, 'body': 'done 1\n\nTASKD ' + trace_hdr}],
+        }
+        snap1 = service.conversation('u1', cid)
+        self.assertEqual(snap1['continuation_mode'], 'native_session')
+        self.assertEqual(snap1['last_trace'].get('workspace_name'), 'agent-space')
+
+        # Turn 2 switches workspace to ws-eps -> must send history instead of delta-only native session continuation!
+        service.send('u1', cid, {'text': 'turn2 in eps', 'workspace': 'ws-eps', 'idempotency_key': str(uuid.uuid4())})
+        fn, args = queued_jobs.pop(0)
+        fn(*args)
+        body2 = json.loads(fixtures.Node.sends[-1][1].split('\n', 1)[1])
+        self.assertEqual(body2['workspace'], 'ws-eps')
+        self.assertNotIn('session_ref', body2)
+        self.assertGreaterEqual(len(body2.get('history', [])), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
