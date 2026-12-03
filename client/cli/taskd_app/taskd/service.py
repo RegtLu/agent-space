@@ -129,6 +129,55 @@ class ProviderLoop:
         self.queries = dict(list(self.queries.items())[-2000:])
         atomic_json(self.queries_path, self.queries)
 
+    def _fs_browse(self, task_id, peer, message, payload):
+        """Owner-only filesystem directory & local Codex session explorer query."""
+        from .fs_explorer import browse_fs, is_owner_peer
+        data_dir = self.store.root.parent.parent if self.store and self.store.root else None
+        env = {'task': task_id, 'kind': 'fs_browse', 'state': 'completed', 'a2a_state': 'completed'}
+        if payload.get('protocol', PROTOCOL) != PROTOCOL:
+            env.update(state='rejected', a2a_state='rejected', reason='unsupported_protocol')
+            body_obj = {'ok': False, 'error': '不支持的协议版本'}
+        elif not is_owner_peer(data_dir, peer, self.engine.accepts_peer):
+            env.update(state='rejected', a2a_state='rejected', reason='owner_only')
+            body_obj = {'ok': False, 'error': '仅设备所属人可浏览本机目录与历史会话。'}
+        else:
+            req_path = payload.get('path')
+            if req_path is not None and (not isinstance(req_path, str) or len(req_path) > 320):
+                env.update(state='rejected', a2a_state='rejected', reason='invalid_path')
+                body_obj = {'ok': False, 'error': '目录路径格式无效。'}
+            else:
+                ws_list = []
+                codex_homes = []
+                if self.quick and getattr(self.quick, 'router', None) is not None:
+                    try:
+                        ws_list = self.quick.router.capabilities_workspaces() or []
+                    except Exception:
+                        ws_list = []
+                exec_obj = getattr(self.engine, 'executor', None)
+                if getattr(exec_obj, 'codex_home', None):
+                    codex_homes.append(exec_obj.codex_home)
+                try:
+                    res = browse_fs(
+                        req_path,
+                        default_work_dir=self.engine.work_dir,
+                        workspaces=ws_list,
+                        codex_homes=codex_homes,
+                    )
+                    body_obj = {'ok': True, 'anet_fs': 1, **res}
+                except ValueError as err:
+                    body_obj = {'ok': False, 'anet_fs': 1, 'error': str(err)}
+                except Exception:
+                    body_obj = {'ok': False, 'anet_fs': 1, 'error': '读取远端目录失败'}
+        body = json.dumps(body_obj, ensure_ascii=False)
+        try:
+            self.transport.reply(task_id, body + '\n\n' + status_line(env), env['a2a_state'])
+        except Exception as e:
+            self.log.warning('fs_browse reply to %s failed: %s', task_id, e)
+            return
+        self.queries[task_id] = message['id']
+        self.queries = dict(list(self.queries.items())[-2000:])
+        atomic_json(self.queries_path, self.queries)
+
     def tick(self):
         if self.quick:
             self.quick.durable.recover()
@@ -166,6 +215,9 @@ class ProviderLoop:
             kind, payload = parse_message(mine[0]['text'])
             if rec is None and kind == 'control' and payload.get('taskd') == 'capabilities':
                 self._capabilities(tid, full.get('peer') or s.get('peer'), mine[0])
+                continue
+            if rec is None and kind == 'control' and payload.get('taskd') == 'fs_browse':
+                self._fs_browse(tid, full.get('peer') or s.get('peer'), mine[0], payload)
                 continue
             if rec is None and kind == 'control' and payload.get('taskd') in ('status', 'logs', 'reconcile_stop'):
                 self._status_query(tid, full.get('peer') or s.get('peer'), mine[0], payload)
@@ -363,12 +415,23 @@ class Daemon:
             self.delivery_thread.join()
 
     def write_status(self):
+        caps = None
+        if self.engine and self.capabilities is not None:
+            caps = dict(self.capabilities)
+            caps['fs_explorer'] = True
+            caps['codex_session_resume'] = True
+            if self.quick and getattr(self.quick, 'router', None) is not None:
+                try:
+                    caps['profiles'] = self.quick.router.capabilities_profiles() or None
+                    caps['workspaces'] = self.quick.router.capabilities_workspaces() or None
+                except Exception:
+                    pass
         st = {'ts': time.time(), 'at': utcnow(), 'version': VERSION, 'pid': os.getpid(),
               'accept_tasks': self.engine is not None and not self.hold.is_set(), 'requester': self.relay is not None,
               'maintenance': self.hold.is_set(),
               'executor': (self.config.get('executor') or {}).get('type'),
               'executor_ready': bool(self.selftest.get('ok')) and self.engine is not None and not self.hold.is_set(),
-              'capabilities': self.capabilities if self.engine else None}
+              'capabilities': caps}
         if self.relay:
             st['requester_binding'] = BINDING_PROTOCOL
             if self.bindings and self.bindings.owned_sources is not None and not self.hold.is_set():
@@ -473,6 +536,13 @@ class Daemon:
                 self.log.warning('update startup validation did not release admission; service remains in maintenance')
             while not self.stop.wait(1):
                 if (self.root / 'stop').exists():
+                    break
+                if (self.root / 'reload').exists() and self.is_idle():
+                    try:
+                        (self.root / 'reload').unlink()
+                    except OSError:
+                        pass
+                    self.request_restart()
                     break
         finally:
             if local_bus is not None:

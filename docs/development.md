@@ -16,7 +16,7 @@ powershell -NoProfile -File client/windows/desktop/build.ps1
 
 本地预览使用独立 SQLite 数据目录。默认目录为 `agent-portal/.data`，首次管理员入口在该目录里的 `admin-setup-link.txt`。自托管时设置 `PORTAL_DATA`、`PORTAL_URL`、`ANET_HUB_URL`、`ANET_HUB_LOCAL` 和 `PORTAL_HUB_HELPER`。Hub 使用按上游许可部署的自有实例，或连接已授权的实例。
 
-账户接入与对话服务在同一主机上运行，分别用 `agent-portal/account/account_sidecar.py` 和 `agent-portal/chat/chat_server.py` 启动。两者以 `--portal-code` 指向门户目录，共用上述门户环境变量和数据目录。部署使用 HTTPS 反向代理，把 `/api/client/` 转发到回环端口 8891，把 `/api/chat/` 和 `/api/v1/` 转发到回环端口 8892。完整对话还需要部署者配置有权限的 ANet 节点。
+账户接入与对话服务在同一主机上运行，分别用 `agent-portal/account/account_sidecar.py` 和 `agent-portal/chat/chat_server.py` 启动。两者以 `--portal-code` 指向门户目录，共用上述门户环境变量和数据目录。部署使用 HTTPS 反向代理，把 `/api/client/` 转发到回环端口 8891，把 `/mcp`、`/oauth/`、`/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server`、`/api/oauth/`、`/api/pa-approvals`、`/api/access-tokens`、`/api/chat/` 和 `/api/v1/` 转发到回环端口 8892（单进程本地预览时 `server.py` 也会自动挂载上述路由）。完整对话还需要部署者配置有权限的 ANet 节点。
 
 下载页读取 `/api/desktop-release` 和 `/downloads/anet-config/<版本>/release.json`；CLI 版本取自 `/api/config` 的 `cli_release`（扫描 `PORTAL_CLI_DOWNLOADS`，默认 `<PORTAL_DESKTOP_DOWNLOADS>/anet-config` 下最新的版本目录），不可用时回退到 `download.js` 内置版本。自托管下载时，应将 Windows 安装包放入 `PORTAL_DESKTOP_DOWNLOADS` 指向的目录，并提供与实际文件匹配的 `desktop-release.json`。CLI 发布目录由反向代理提供文件；自托管 CLI 的引导脚本和发布校验值应指向该部署的 HTTPS 下载地址。直接安装当前公版时，从[线上下载页](https://124.222.173.36:8888/download)获取。
 

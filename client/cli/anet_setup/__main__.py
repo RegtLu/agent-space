@@ -62,12 +62,12 @@ OK_STATES = {'connected', 'installed', 'reused', 'ready', 'signed_in', 'configur
 FAIL_STATES = {'error', 'failed'}
 SECTION_LABELS = {
     'account': '账户', 'configuration': '配置', 'connection': '连接', 'companion': '协作服务',
-    'workspace': '工作目录', 'agents': '智能体软件', 'harnesses': '智能体软件', 'service': '服务',
+    'workspace': '工作目录', 'workspaces': '已登记工作目录', 'agents': '智能体软件', 'harnesses': '智能体软件', 'service': '服务',
     'receiver': '接收任务', 'profiles': '角色画像', 'profile': '角色画像', 'node': '节点',
 }
 FIELD_LABELS = {'portal': '门户', 'url': '门户', 'username': '账户', 'workspace': '工作目录', 'path': '目录',
                 'binary': 'ANet 程序', 'version': '版本', 'prefix': '安装目录'}
-HIDDEN_KEYS = ('schema', 'message', 'reason', 'summary', 'state', 'ok', 'detail', 'detail_check', 'binary_resolution', 'code')
+HIDDEN_KEYS = ('schema', 'message', 'reason', 'summary', 'state', 'ok', 'detail', 'detail_check', 'binary_resolution', 'code', 'saved_workspace')
 
 COLOR = False
 
@@ -131,8 +131,13 @@ def parser():
     agents = sub.add_parser('agents', help='查看或接入智能体软件')
     agents.add_argument('operation', nargs='?', choices=('list', 'connect', 'verify'), default='list')
     agents.add_argument('harness', nargs='?', choices=HARNESSES)
-    workspace = sub.add_parser('workspace', help='查看或设置工作目录')
-    workspace.add_argument('path', type=Path, nargs='?')
+    workspace = sub.add_parser('workspace', help='查看或管理多项目工作目录')
+    workspace.add_argument('path', type=Path, nargs='?', help='直接设置默认工作目录路径，或配合 --add 添加项目文件夹')
+    workspace.add_argument('--add', action='store_true', help='将路径添加进工作目录列表（默认不强制覆盖原默认项，除非同时传 --set-default）')
+    workspace.add_argument('--name', help='项目目录显示名称（如 前端仓库）')
+    workspace.add_argument('--auto-children', action=argparse.BooleanOptionalAction, default=None, help='自动识别该父目录下的子项目文件夹')
+    workspace.add_argument('--default', dest='default_ws', help='将指定工作目录标识或路径设为默认')
+    workspace.add_argument('--remove', dest='remove_ws', help='移除指定工作目录标识')
     service = sub.add_parser('service', help='管理本机 ANet 服务')
     service.add_argument('operation', choices=('status', 'start', 'stop'), default='status', nargs='?')
     receiver = sub.add_parser('receiver', help='设置此设备接收获授权的协作任务')
@@ -339,9 +344,21 @@ def display(value, as_json=False, indent=0):
             print(' ' * inner + heading(SECTION_LABELS.get(key, key) + '：'))
             for row in item:
                 if isinstance(row, dict):
-                    description = row.get('message') or row.get('reason') or row.get('detail') or STATE_LABELS.get(row.get('state'), row.get('state', ''))
-                    name = row.get('name') or NAMES.get(row.get('harness') or row.get('id'), row.get('id') or key)
-                    _line(inner + 2, row.get('state'), str(name) + ' · ' + str(description))
+                    if key == 'workspaces' and row.get('path'):
+                        tags = []
+                        if row.get('is_default'):
+                            tags.append('默认')
+                        if row.get('auto_children'):
+                            tags.append('含子项目发现')
+                        if row.get('auto_discovered'):
+                            tags.append('自动发现')
+                        suffix = ('（' + ' · '.join(tags) + '）') if tags else ''
+                        _line(inner + 2, 'ready' if row.get('exists', True) else 'needs_attention',
+                              f"{row.get('name') or row.get('id')} [{row.get('id')}] · {row.get('path')}{suffix}")
+                    else:
+                        description = row.get('message') or row.get('reason') or row.get('detail') or STATE_LABELS.get(row.get('state'), row.get('state', ''))
+                        name = row.get('name') or NAMES.get(row.get('harness') or row.get('id'), row.get('id') or key)
+                        _line(inner + 2, row.get('state'), str(name) + ' · ' + str(description))
                 else:
                     print(' ' * (inner + 2) + str(row))
         elif isinstance(item, dict):
@@ -584,9 +601,20 @@ def main(argv=None):
                     raise UsageError('请指定要接入或检查的软件。')
                 request = {'action': 'config.status' if args.operation == 'list' else 'config.' + args.operation, 'harness': args.harness}
             else:
-                request = requests[args.command]
-                if args.command == 'workspace' and args.path:
-                    request['path'] = str(args.path.expanduser().absolute())
+                request = dict(requests[args.command])
+                if args.command == 'workspace':
+                    if getattr(args, 'remove_ws', None):
+                        request.update(operation='remove', id=args.remove_ws)
+                    elif getattr(args, 'default_ws', None):
+                        request.update(operation='set_default', id=args.default_ws)
+                    elif args.path:
+                        request['path'] = str(args.path.expanduser().absolute())
+                        request['operation'] = 'add' if getattr(args, 'add', False) else 'save'
+                        request['set_default'] = not getattr(args, 'add', False)
+                        if getattr(args, 'name', None):
+                            request['name'] = args.name
+                        if getattr(args, 'auto_children', None) is not None:
+                            request['auto_children'] = bool(args.auto_children)
             result = execute(request, ctx)
             display(result, args.json)
         return exit_code(result)

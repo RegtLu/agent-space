@@ -82,3 +82,30 @@ print(result)
 
 此示例只提交一次并查询一次。实际程序可继续查询 GET 接口直到状态改变；
 不要因为HTTP超时就产生新编号、重复提交同一业务意图。
+
+
+----------------------------------------------------------------------
+个人助理 Remote MCP 与 OAuth 2.1 接入（Grok Bot / OpenAI Dots）
+
+MCP 端点：POST https://124.222.173.36:8888/mcp （Streamable HTTP JSON-RPC 2.0）
+OAuth 2.1 发现：
+  GET /.well-known/oauth-protected-resource
+  GET /.well-known/oauth-authorization-server
+  POST /oauth/register     （RFC 7591 动态客户端注册）
+  GET  /oauth/authorize    （PKCE S256 授权码请求，跳转门户勾选设备与角色画像）
+  POST /oauth/token        （authorization_code 与滑动续期 refresh_token）
+  POST /oauth/revoke       （即时吊销令牌与续期链）
+
+细粒度权限范围（Scopes）：
+  agents:read     查看授权智能体列表、角色画像与任务实时进度
+  delegate:quick  发起或续接多轮快速对话（支持按智能体锁定允许的 profile）
+  delegate:long   发起结构化 taskd/1 长任务（含验收条件与步数/时长预算）
+  artifacts:read  列出并下载任务附件与交付产物
+
+MCP 工具列表：
+  anet_list_agents      列出获授权智能体、在线状态、允许角色画像(grant.profiles)与长任务能力
+  anet_delegate_quick   发起/续接快速协作（内置短等待与热会话复用；受审批拦截时返回 approve_url）
+  anet_delegate_long    委派结构化 taskd/1 长任务（goal + acceptance + budget）
+  anet_check_task       查询 conversation_id 或 approval_id 的进度、回复与签名回执证据
+  anet_interact_task    补充 input-required 回复、approve_plan、hint 或发起远端 cancel
+  anet_list_artifacts   列出任务附件元数据、下载链接及小文本安全预览

@@ -193,7 +193,7 @@ def agent_view(a, owner, viewer=None):
     elif not a['executor_ready']:v['status']='executor_pending'
     else:v['status']='ready'
     # A node running taskd declares what long tasks it takes (taskd/README.md); stale while offline.
-    caps=long_task_caps(a.get('capabilities')) if a.get('kind')=='agent' and v['status']=='ready' else None
+    caps=long_task_caps(a.get('capabilities'), is_owner=v['is_owner']) if a.get('kind')=='agent' and v['status']=='ready' else None
     v['long_task']=bool(caps);v['capabilities']=caps
     # Declaration is separate from dispatch readiness. This does not grant access
     # or claim that an executor actually accepted or completed any task.
@@ -202,7 +202,7 @@ def agent_view(a, owner, viewer=None):
     # display flags do not admit a caller or grant access to any receiving agent.
     v['send_ready']=bool(a['enabled'] and a['aid'] and recent and a.get('node_connected'))
     v['receive_ready']=bool(v['send_ready'] and a.get('kind')=='agent' and v['status']=='ready')
-    v['reported_capabilities']=long_task_caps(a.get('capabilities')) if a.get('kind')=='agent' and recent else None
+    v['reported_capabilities']=long_task_caps(a.get('capabilities'), is_owner=v['is_owner']) if a.get('kind')=='agent' and recent else None
     v['runtime']=runtime_view(a.get('runtime'),v['is_owner']) if a.get('kind')=='agent' and v['status'] in ('ready','policy_pending','executor_pending') else None
     v['share_content']=bool(a.get('share_content'));v['sync_at']=a.get('sync_at') if v['is_owner'] else None
     v['requester_ready']=bool(a.get('requester_ready') and v['send_ready'])
@@ -514,8 +514,8 @@ def peer_names(c,u,peers):
         out[r['aid']]={'name':r['name'],'owner_name':r['owner_name']}
     return out
 
-def long_task_caps(raw):
-    try:c=json.loads(raw) if raw else None
+def long_task_caps(raw, *, is_owner=True):
+    try:c=raw if isinstance(raw,dict) else (json.loads(raw) if raw else None)
     except (ValueError,TypeError):return None
     if not isinstance(c,dict) or c.get('protocol')!='taskd/1':return None
     limits=c.get('limits') if isinstance(c.get('limits'),dict) else {}
@@ -571,6 +571,20 @@ def long_task_caps(raw):
         pm=_clean_models_obj(item.get('models'))
         if pm:p_row['models']=pm
         profiles_view.append(p_row)
+    workspaces_view=[]
+    for item in (c.get('workspaces') if isinstance(c.get('workspaces'),list) else [])[:32]:
+        if not isinstance(item,dict):continue
+        wid=item.get('id')
+        if not isinstance(wid,str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,48}',wid):continue
+        w_row={
+            'id':wid,
+            'name':str(item.get('name') or wid)[:56],
+            'is_default':bool(item.get('is_default')),
+            'auto_discovered':bool(item.get('auto_discovered')),
+        }
+        if is_owner and isinstance(item.get('path_hint'),str) and item['path_hint'].strip():
+            w_row['path_hint']=item['path_hint'].strip()[:180]
+        workspaces_view.append(w_row)
     out={'protocol':'taskd/1','native':native_view or None,'routing':routing_view or None,'checkers':sorted(str(k)[:60] for k in checkers)[:40],
             'concurrency':limit('concurrency',1000),
             'scheduling':{'scope':'phase','desktop_concurrency':1,'background_unlimited':c['scheduling'].get('background_unlimited') is True} if isinstance(c.get('scheduling'),dict) and c['scheduling'].get('scope')=='phase' else None,
@@ -579,6 +593,9 @@ def long_task_caps(raw):
             'review':c.get('review') is True,'max_hours':limit('max_hours',8760),'max_steps':limit('max_steps',100000)}
     if models_view:out['models']=models_view
     if profiles_view:out['profiles']=profiles_view
+    if workspaces_view:out['workspaces']=workspaces_view
+    if is_owner and c.get('fs_explorer') is True:out['fs_explorer']=True
+    if is_owner and c.get('codex_session_resume') is True:out['codex_session_resume']=True
     return out
 
 def onboarding(a, t):
@@ -709,6 +726,29 @@ def workbuddy():
             WORKBUDDY=module.WorkBuddy(_Portal())
     return WORKBUDDY
 
+CHAT_RUNTIMES={}
+def chat_runtime():
+    import sys as _sys
+    key=str(Path(DATA).resolve())
+    with LOCK:
+        rt=CHAT_RUNTIMES.get(key)
+        if rt is None:
+            chat_dir=str(ROOT/'chat')
+            for p in (chat_dir,str(ROOT)):
+                if p not in _sys.path:_sys.path.insert(0,p)
+            from native_transport import PortalNode
+            from chat_service import Service as ChatService
+            from pa_gateway import PersonalAgentGateway
+            from mcp_http import MCPHttpServer
+            import chat_server as _cs
+            portal_view=_Portal()
+            svc=ChatService(portal_view,PortalNode)
+            gw=PersonalAgentGateway(portal_view,svc)
+            mcp=MCPHttpServer(svc,gw)
+            rt=(_cs,portal_view,svc,gw,mcp)
+            CHAT_RUNTIMES[key]=rt
+        return rt
+
 class Handler(BaseHTTPRequestHandler):
     server_version='AgentPortal/1'
     def log_message(self, fmt, *args): pass  # no credentials/tokens in access logs
@@ -769,6 +809,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):self.dispatch('POST')
     def do_PATCH(self):self.dispatch('PATCH')
     def do_DELETE(self):self.dispatch('DELETE')
+    def do_OPTIONS(self):
+        cs,*_=chat_runtime()
+        if cs.dispatch_chat_options(self):return
+        self.respond({'error':'请求方法无效'},405)
     def workbuddy_route(self,path,method,d):
         broker=workbuddy()
         if path=='/api/workbuddy/callback' and method=='GET' and self.command!='HEAD':
@@ -815,6 +859,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond((ROOT/'native-launcher'/path[1:]).read_bytes(),ctype='application/octet-stream')
             if path=='/healthz':return self.respond({'ok':True,'service':'agent-portal'})
             if path=='/api/config' and method=='GET':return self.respond({'registration_open':True,'harnesses':HARNESSES,'desktop_release':desktop_release.release(ROOT),'cli_release':desktop_release.cli_release(ROOT),'harness_capabilities':desktop_release.capabilities(ROOT)})
+            if path in ('/mcp','/.well-known/openid-configuration') or path.startswith(('/oauth/','/.well-known/oauth-','/api/chat/','/api/v1/','/api/access-tokens','/api/oauth/','/api/pa-approvals')):
+                cs,pv,svc,gw,mcp=chat_runtime()
+                return cs.dispatch_chat_request(self,method,pv,svc,gw,mcp)
             if method not in ['GET']:
                 origin=self.headers.get('Origin')
                 if origin and origin!=BASE:raise Problem('不接受跨站请求',403)
@@ -959,8 +1006,9 @@ class Handler(BaseHTTPRequestHandler):
                         caller=self.headers.get('X-ANet-Caller','') if path.endswith('/inbound') else str(d.get('caller',''))
                         peer=one(c,'SELECT a.owner_id FROM agents a JOIN users u ON a.owner_id=u.id WHERE a.aid=? AND a.enabled=1 AND u.enabled=1 UNION ALL SELECT s.user_id FROM assistants s JOIN users u ON u.id=s.user_id WHERE s.aid=? AND u.enabled=1',(caller,caller))
                         ok=bool(a['kind']=='agent' and peer and (a['visibility']=='public' or a['owner_id']==peer['owner_id']))
+                        is_owner_peer=bool(ok and peer and peer['owner_id']==a['owner_id'])
                         if a['kind']=='agent':PULSES.append((now(),a['id'],caller[:120],ok))
-                        return self.respond({'admit':ok})
+                        return self.respond({'admit':ok,'is_owner_peer':is_owner_peer})
                     raise Problem('接口不存在',404)
                 u=self.user(c,method!='GET')
                 if path=='/api/me':return self.respond({k:u[k] for k in ['id','username','name','role','csrf']})

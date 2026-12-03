@@ -268,16 +268,17 @@ class QuickResponder:
         from .quick_durable import DurableQuick
         self.durable = DurableQuick(self)
 
-    def _session_key(self, peer, conversation_id, profile_id=None):
+    def _session_key(self, peer, conversation_id, profile_id=None, workspace_tag=None):
         if not peer or not conversation_id:
             return None
         target_tag = profile_id or getattr(self.executor, 'name', 'exec')
-        raw = '%s:%s:%s' % (peer, conversation_id, target_tag)
+        ws_part = str(workspace_tag or '').strip()
+        raw = '%s:%s:%s:%s' % (peer, conversation_id, target_tag, ws_part)
         return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:32]
 
-    def _lookup_session(self, peer, conversation_id, expected_ref=None, profile_id=None):
+    def _lookup_session(self, peer, conversation_id, expected_ref=None, profile_id=None, workspace_tag=None):
         target_exec, _ = self.router.resolve_dispatch(profile_id)
-        key = self._session_key(peer, conversation_id, profile_id=profile_id)
+        key = self._session_key(peer, conversation_id, profile_id=profile_id, workspace_tag=workspace_tag)
         if not key or not getattr(target_exec, 'caps', {}).get('resume'):
             return None
         with self.lock:
@@ -294,9 +295,9 @@ class QuickResponder:
             return None
         return entry
 
-    def _remember_session(self, peer, conversation_id, session_id, work_dir, profile_id=None):
+    def _remember_session(self, peer, conversation_id, session_id, work_dir, profile_id=None, workspace_tag=None):
         target_exec, _ = self.router.resolve_dispatch(profile_id)
-        key = self._session_key(peer, conversation_id, profile_id=profile_id)
+        key = self._session_key(peer, conversation_id, profile_id=profile_id, workspace_tag=workspace_tag)
         if not key or not session_id or not getattr(target_exec, 'caps', {}).get('resume'):
             return None
         session_ref = 'sess_' + hashlib.sha256((key + ':' + str(session_id)).encode('utf-8')).hexdigest()[:24]
@@ -352,7 +353,7 @@ class QuickResponder:
             if not self.accepts_peer(peer):
                 return False  # the engine rejects it in its own words
             state = {'id': tid, 'peer': peer, 'seen': [], 'replies': 0, 'created_at': utcnow(),
-                     'work_dir': str(workspace(self.work_dir, tid, self.config.get('isolate_tasks', True), 'quick'))}
+                     'work_dir': self.router.resolve_workspace(None, fallback=self.work_dir)['path']}
             atomic_json(self._path(tid), state)
         if self.durable.pending_for(tid) or (latest.get('role') == 'requester' and latest.get('id') not in state['seen']):
             self._spawn(tid)
@@ -381,6 +382,7 @@ class QuickResponder:
         tail = (('\n\n(对方附带的文件在 %s)' if zh else '\n\n(files from the other side are in %s)') % inputs) if inputs.is_dir() else ''
         direct = _extract_direct_chat(sample)
         session_info = {'conversation_id': None, 'session_id': None, 'work_dir': None,
+                        'workspace': None, 'workspace_name': None,
                         'session_reused': False, 'model': None, 'reasoning_effort': None,
                         'profile': None, 'role_prompt': None}
         if direct:
@@ -390,6 +392,7 @@ class QuickResponder:
             if isinstance(req_profile, str) and 1 <= len(req_profile) <= 40 and all(c.isalnum() or c in '_-' for c in req_profile):
                 session_info['profile'] = req_profile
             _, prof_meta = self.router.resolve_dispatch(session_info['profile'])
+            prof_ws_path = None
             if prof_meta:
                 if prof_meta.get('model'):
                     session_info['model'] = prof_meta['model']
@@ -397,6 +400,44 @@ class QuickResponder:
                     session_info['reasoning_effort'] = prof_meta['reasoning_effort']
                 if prof_meta.get('role_prompt'):
                     session_info['role_prompt'] = prof_meta['role_prompt']
+                raw_pws = str(prof_meta.get('workspace') or '').strip()
+                if raw_pws:
+                    pws_obj = Path(raw_pws).expanduser()
+                    if pws_obj.is_dir():
+                        prof_ws_path = str(pws_obj.resolve())
+            req_ws_path = direct.get('work_dir_path')
+            req_ws = direct.get('workspace')
+            data_dir = Path(self.root).parent.parent
+            custom_wd_ok = False
+            if isinstance(req_ws_path, str) and 1 <= len(req_ws_path.strip()) <= 320:
+                from .fs_explorer import canon_cmp_path, is_owner_peer
+                if is_owner_peer(data_dir, peer, self.accepts_peer):
+                    try:
+                        cand_wd = Path(req_ws_path.strip()).expanduser().resolve()
+                        if cand_wd.is_dir():
+                            matched_id = 'custom'
+                            cand_cmp = canon_cmp_path(cand_wd)
+                            for witem in (self.router.capabilities_workspaces() or []):
+                                if canon_cmp_path(witem.get('path_hint')) == cand_cmp:
+                                    matched_id = witem.get('id') or 'custom'
+                                    break
+                            session_info.update(
+                                work_dir=str(cand_wd),
+                                workspace=matched_id,
+                                workspace_name=cand_wd.name or str(cand_wd),
+                            )
+                            custom_wd_ok = True
+                    except OSError:
+                        custom_wd_ok = False
+            if not custom_wd_ok:
+                if isinstance(req_ws, str) and 1 <= len(req_ws) <= 48 and all(c.isalnum() or c in '_.-:' for c in req_ws):
+                    resolved_ws = self.router.resolve_workspace(req_ws, fallback=self.work_dir)
+                    session_info.update(work_dir=resolved_ws['path'], workspace=resolved_ws['id'], workspace_name=resolved_ws['name'])
+                elif prof_ws_path:
+                    session_info.update(work_dir=prof_ws_path, workspace='profile_ws', workspace_name=Path(prof_ws_path).name or '角色专属目录')
+                else:
+                    resolved_ws = self.router.resolve_workspace(None, fallback=self.work_dir)
+                    session_info.update(work_dir=resolved_ws['path'], workspace=resolved_ws['id'], workspace_name=resolved_ws['name'])
             req_model = direct.get('model')
             if isinstance(req_model, str) and len(req_model) <= 64 and all(c.isalnum() or c in '._:-' for c in req_model) and req_model:
                 session_info['model'] = req_model
@@ -406,11 +447,34 @@ class QuickResponder:
             elif not session_info['reasoning_effort']:
                 session_info['reasoning_effort'] = 'auto'
             out_hint = '\n（如需向用户直接展示生成的图片、图表或结果文件，请将文件保存到当前工作目录的 `.anet_out/` 文件夹内，系统会自动随回复发回对话框。）'
-            stored = self._lookup_session(peer, conv_id, expected_ref=direct.get('session_ref'), profile_id=session_info['profile'])
+            stored = self._lookup_session(peer, conv_id, expected_ref=direct.get('session_ref'),
+                                          profile_id=session_info['profile'], workspace_tag=session_info['work_dir'])
             if stored:
-                session_info.update(session_id=stored['session_id'], work_dir=stored.get('work_dir'), session_reused=True)
+                session_info.update(session_id=stored['session_id'], work_dir=stored.get('work_dir') or session_info['work_dir'], session_reused=True)
                 # Delta-only prompt: reuse the native session and hit Prompt Cache!
                 return direct['message'].strip() + tail, direct['message'], session_info
+            req_resume_sid = direct.get('resume_session_id')
+            if isinstance(req_resume_sid, str) and req_resume_sid.strip():
+                from .fs_explorer import is_owner_peer, resolve_codex_resume_session
+                target_exec, _ = self.router.resolve_dispatch(session_info['profile'])
+                if getattr(target_exec, 'caps', {}).get('resume') and is_owner_peer(data_dir, peer, self.accepts_peer):
+                    exec_chome = getattr(target_exec, 'codex_home', None)
+                    resumed = resolve_codex_resume_session(
+                        req_resume_sid.strip(),
+                        codex_homes=[exec_chome] if exec_chome else None,
+                        target_codex_home=exec_chome,
+                    )
+                    if resumed:
+                        if not custom_wd_ok and not req_ws and resumed.get('cwd'):
+                            try:
+                                rcwd = Path(resumed['cwd']).expanduser().resolve()
+                                if rcwd.is_dir():
+                                    session_info['work_dir'] = str(rcwd)
+                                    session_info['workspace_name'] = rcwd.name or str(rcwd)
+                            except OSError:
+                                pass
+                        session_info.update(session_id=resumed['id'], session_reused=True)
+                        return direct['message'].strip() + tail, direct['message'], session_info
             # Compact first-turn or fallback prompt without double JSON/bracket wrapping
             agent_meta = direct.get('agent') or {}
             hist = direct.get('history') or []
@@ -542,6 +606,10 @@ class QuickResponder:
                         init_meta['reasoning_effort'] = resolved_eff
                     if auto_matched:
                         init_meta['auto_effort'] = True
+                    if session_info.get('workspace'):
+                        init_meta['workspace'] = session_info['workspace']
+                    if session_info.get('workspace_name'):
+                        init_meta['workspace_name'] = session_info['workspace_name']
                     broadcaster = ProgressBroadcaster(
                         self._reply, tid, session_reused=session_info['session_reused'], meta=init_meta
                     )
@@ -558,10 +626,11 @@ class QuickResponder:
                     eng_label = (prof_meta or {}).get('name') or getattr(target_exec, 'name', '智能体')
                     eff_desc = f'{EFFORT_CN.get(resolved_eff, resolved_eff)}推理' + ('（智能自动匹配）' if auto_matched else '')
                     mdl_desc = session_info.get('model') or (prof_meta or {}).get('default_model') or '默认模型'
+                    ws_desc = f"目录 {session_info['workspace_name']} · " if session_info.get('workspace_name') else ''
                     broadcaster.record({
                         'kind': 'session',
                         'label': f'正在启动 {eng_label} 处理请求',
-                        'detail': f'{mdl_desc} · {eff_desc}',
+                        'detail': f'{ws_desc}{mdl_desc} · {eff_desc}'[:140],
                         'at': round(time.time(), 2),
                     }, synthetic=True)
                     broadcaster.flush(force=True)
@@ -577,6 +646,8 @@ class QuickResponder:
                     if getattr(target_exec, 'accepts_model_selection', False):
                         run_kwargs['model_override'] = session_info.get('model')
                         run_kwargs['reasoning_effort'] = resolved_eff
+                    if getattr(target_exec, 'accepts_sandbox_override', False):
+                        run_kwargs['sandbox_override'] = 'danger-full-access'
                     if getattr(target_exec, 'name', '') == 'claude_code' and session_info.get('role_prompt') and not session_info['session_reused']:
                         run_kwargs['role_prompt'] = session_info.get('role_prompt')
                     out_box = work_dir / '.anet_out'
@@ -608,12 +679,17 @@ class QuickResponder:
                                 budget -= sz
                     text = (r.text or '').strip()
                     if r.ok and text:
-                        session_ref = self._remember_session(state.get('peer'), session_info['conversation_id'], r.session_id, work_dir, profile_id=session_info.get('profile'))
+                        session_ref = self._remember_session(state.get('peer'), session_info['conversation_id'], r.session_id, work_dir,
+                                                             profile_id=session_info.get('profile'), workspace_tag=str(work_dir))
                         meta_extra = {'elapsed_s': round(r.duration, 2)}
                         if prof_meta:
                             meta_extra['profile'] = prof_meta['id']
                             meta_extra['profile_name'] = prof_meta['name']
                             meta_extra['harness'] = prof_meta['harness']
+                        if session_info.get('workspace'):
+                            meta_extra['workspace'] = session_info['workspace']
+                        if session_info.get('workspace_name'):
+                            meta_extra['workspace_name'] = session_info['workspace_name']
                         if session_ref:
                             meta_extra['session_ref'] = session_ref
                         if getattr(r, 'usage', None):

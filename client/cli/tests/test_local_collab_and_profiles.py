@@ -379,6 +379,207 @@ class LocalCollabAndProfilesTest(unittest.TestCase):
             self.assertEqual(comp[0][3], ['chart.png'])
             self.assertIn('"auto_effort":true', comp[0][1])
 
+    def test_multi_workspace_registry_auto_children_and_direct_execution(self):
+        from anet_harnesses.workspaces import WorkspaceRegistry
+        from anet_harnesses.client_config import Client, Conflict
+        from taskd.quick import QuickResponder
+        from taskd.store import Store, atomic_json
+        from taskd.executors.codex import CodexExecutor
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            node, home, ws_default, _ = self._make_fixture(root)
+
+            # Create a parent projects folder with two child repos and one dot-folder
+            projects = root / 'Projects'
+            proj_alpha = projects / 'alpha-api'
+            proj_beta = projects / 'beta-ui'
+            proj_hidden = projects / '.cache'
+            for p in (proj_alpha, proj_beta, proj_hidden):
+                p.mkdir(parents=True)
+            (proj_alpha / '.git').mkdir()
+            (proj_beta / 'package.json').write_text('{"name":"beta-ui"}\n', encoding='utf-8')
+
+            # Simulate existing selftest.json so Client.workspace MUST NOT mutate taskd/config.json
+            (node / 'taskd').mkdir(parents=True, exist_ok=True)
+            (node / 'taskd' / 'config.json').write_text(json.dumps({'work_dir': str(ws_default)}) + '\n', encoding='utf-8')
+            (node / 'taskd' / 'selftest.json').write_text('{"ok":true,"fingerprint":"sealed"}\n', encoding='utf-8')
+            taskd_cfg_before = (node / 'taskd' / 'config.json').read_bytes()
+
+            client = Client({'anet_root': str(node), 'config_home': str(home)})
+            # Reject choosing internal .anet data directory
+            with self.assertRaises(Conflict):
+                client.workspace(str(node / 'client'))
+
+            # Register parent Projects directory with auto_children=True (without replacing default), then update it again to verify atomic overwrite
+            client.workspace(str(ws_default), operation='save', name='默认工作区 (ANet)', set_default=True)
+            res = client.workspace(str(projects), operation='save', name='所有项目', auto_children=True, set_default=False)
+            self.assertEqual((node / 'taskd' / 'config.json').read_bytes(), taskd_cfg_before)
+            ws_items = res['workspaces']
+            names = {w['name'] for w in ws_items}
+            self.assertIn('所有项目', names)
+            self.assertIn('所有项目 / alpha-api', names)
+            self.assertIn('所有项目 / beta-ui', names)
+            self.assertFalse(any('.cache' in n for n in names))
+
+            alpha_item = next(w for w in ws_items if w['name'].endswith('alpha-api'))
+            beta_item = next(w for w in ws_items if w['name'].endswith('beta-ui'))
+            self.assertTrue(alpha_item.get('auto_discovered'))
+
+            # Verify CodexExecutor defaults to danger-full-access and honors sandbox_override
+            ce = CodexExecutor('/bin/echo')
+            self.assertEqual(ce.sandbox, 'danger-full-access')
+            argv = ce.argv(work_dir=proj_alpha, out_file=root / 'out.txt', sandbox_override='danger-full-access')
+            self.assertIn('danger-full-access', argv)
+            self.assertNotIn('workspace-write', argv)
+
+            # Verify QuickResponder runs directly inside selected workspace (NOT taskd-work/quick/ix_xxx)
+            # and isolates session reuse when switching workspaces!
+            store = Store(node / 'taskd' / 'state')
+            (node / 'taskd' / 'state' / 'quick').mkdir(parents=True, exist_ok=True)
+            exec_runs = []
+            replies = []
+            current_ws_req = [alpha_item['id']]
+
+            class WsTransport:
+                def get(self, tid):
+                    payload = json.dumps({
+                        'conversation_id': 'conv-ws-switch',
+                        'message': '查看当前项目代码',
+                        'workspace': current_ws_req[0],
+                    }, ensure_ascii=False)
+                    return {
+                        'id': tid, 'peer': 'bpeer', 'state': 'submitted',
+                        'messages': [{'id': f'm-{tid}', 'role': 'requester', 'text': '来自用户的直接对话。\n' + payload}],
+                    }
+                def reply(self, tid, text, state, files=None):
+                    replies.append((tid, text, state))
+
+            class WsExec:
+                name = 'codex'
+                accepts_model_selection = True
+                accepts_sandbox_override = True
+                caps = {'resume': True}
+                def run(self, prompt, *, work_dir, timeout, session=None, mode='task', **kwargs):
+                    exec_runs.append({'work_dir': Path(work_dir).resolve(), 'session': session, 'kwargs': kwargs})
+                    return ExecResult(True, 'ok', session_id=session or f'sess-{len(exec_runs)}', duration=0.2)
+
+            qr = QuickResponder(WsExec(), WsTransport(), store, ws_default, {'anet_root': str(node), 'config_home': str(home)}, root / 'inputs')
+            qr.router.resolve_dispatch = lambda profile_id=None: (qr.executor, None)
+
+            # Turn 1 in alpha-api
+            qr.cancel_events['ix_w1'] = threading.Event()
+            atomic_json(qr._path('ix_w1'), {'id': 'ix_w1', 'peer': 'bpeer', 'seen': [], 'replies': 0})
+            qr._answer('ix_w1')
+            self.assertEqual(exec_runs[0]['work_dir'], proj_alpha.resolve())
+            self.assertNotIn('taskd-work', str(exec_runs[0]['work_dir']))
+            self.assertEqual(exec_runs[0]['kwargs'].get('sandbox_override'), 'danger-full-access')
+            self.assertIsNone(exec_runs[0]['session'])
+
+            # Turn 2 still in alpha-api -> reuses sess-1
+            qr.cancel_events['ix_w2'] = threading.Event()
+            atomic_json(qr._path('ix_w2'), {'id': 'ix_w2', 'peer': 'bpeer', 'seen': [], 'replies': 0})
+            qr._answer('ix_w2')
+            self.assertEqual(exec_runs[1]['work_dir'], proj_alpha.resolve())
+            self.assertEqual(exec_runs[1]['session'], 'sess-1')
+
+            # Turn 3 switches to beta-ui -> runs directly in beta-ui AND starts fresh session!
+            current_ws_req[0] = beta_item['id']
+            qr.cancel_events['ix_w3'] = threading.Event()
+            atomic_json(qr._path('ix_w3'), {'id': 'ix_w3', 'peer': 'bpeer', 'seen': [], 'replies': 0})
+            qr._answer('ix_w3')
+            self.assertEqual(exec_runs[2]['work_dir'], proj_beta.resolve())
+            self.assertIsNone(exec_runs[2]['session'])
+
+    def test_unified_reused_node_app_sync_and_busy_deferral(self):
+        import hashlib
+        import importlib.util
+        import time
+        from taskd import builtin
+
+        ie_path = Path(__file__).resolve().parents[2] / 'windows/installer/install_engine.py'
+        spec = importlib.util.spec_from_file_location('install_engine_test', ie_path)
+        ie = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ie)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data = root / 'data'
+            node = root / 'anet'
+            app = node / 'taskd/app/taskd'
+            payload = root / 'payload'
+            p_app = payload / 'node/taskd/app/taskd'
+            for d in (data, app, p_app):
+                d.mkdir(parents=True)
+
+            (app / 'sample.py').write_text('VERSION = 1\n', encoding='utf-8')
+            new_bytes = b'VERSION = 2\n'
+            (p_app / 'sample.py').write_bytes(new_bytes)
+
+            cfg = {
+                'work_dir': str(root),
+                'executor': {'type': 'codex', 'sandbox': 'danger-full-access'},
+                'requester': {
+                    'harness_sources': {
+                        'enabled': True,
+                        'release_policy': {
+                            'package_schema': 'anet-harness-release-closure/2',
+                            'package_sha256': '0' * 64,
+                            'service_exe_sha256': '1' * 64,
+                        },
+                    },
+                },
+            }
+            cfg_path = node / 'taskd/config.json'
+            cfg_path.write_text(json.dumps(cfg) + '\n', encoding='utf-8')
+            old_fp = builtin.fingerprint(cfg, node / 'taskd/app')
+            (node / 'taskd/selftest.json').write_text(json.dumps({'ok': True, 'fingerprint': old_fp}) + '\n', encoding='utf-8')
+
+            manifest = {
+                'harness_release': {'schema': 'anet-harness-release-closure/2', 'package_sha256': 'f' * 64},
+                'files': [{
+                    'path': 'node/taskd/app/taskd/sample.py',
+                    'bytes': len(new_bytes),
+                    'sha256': hashlib.sha256(new_bytes).hexdigest(),
+                }],
+            }
+            receipt = {'release': '0.3.0-preview.16', 'data_root': str(data), 'node_reused': True,
+                       'runtime': {'anet_root': str(node), 'node_root': str(node / 'taskd')}}
+
+            # 1. Busy daemon defers upgrade without touching app or selftest
+            (node / 'taskd/status.json').write_text(
+                json.dumps({'ts': time.time(), 'work': {'counts': {'running': 1, 'queued': 0}}}),
+                encoding='utf-8',
+            )
+            ie.sync_reused_node_app(None, receipt, payload, manifest)
+            st_busy = json.loads((data / 'setup-state.json').read_text('utf-8'))
+            self.assertEqual(st_busy['state'], 'existing_node_busy_deferred')
+            self.assertEqual((app / 'sample.py').read_text('utf-8'), 'VERSION = 1\n')
+
+            # 2. Idle daemon upgrades app atomically, updates package_sha256, preserves selftest fingerprint, and touches reload
+            (node / 'taskd/status.json').write_text(
+                json.dumps({'ts': time.time(), 'work': {'counts': {'running': 0, 'queued': 0}}}),
+                encoding='utf-8',
+            )
+            with patch.object(ie, 'execute', return_value=''):
+                ie.sync_reused_node_app(None, receipt, payload, manifest)
+            st_ok = json.loads((data / 'setup-state.json').read_text('utf-8'))
+            self.assertEqual(st_ok['state'], 'existing_node_app_upgraded')
+            self.assertTrue(st_ok['selftest_preserved'])
+            self.assertEqual((app / 'sample.py').read_bytes(), new_bytes)
+            self.assertTrue((node / 'taskd/reload').exists())
+            new_cfg = json.loads(cfg_path.read_text('utf-8'))
+            self.assertEqual(new_cfg['requester']['harness_sources']['release_policy']['package_sha256'], 'f' * 64)
+            new_st = json.loads((node / 'taskd/selftest.json').read_text('utf-8'))
+            self.assertTrue(new_st['ok'])
+            self.assertEqual(new_st['fingerprint'], builtin.fingerprint(new_cfg, node / 'taskd/app'))
+
+            # 3. Subsequent run is idempotent
+            ie.sync_reused_node_app(None, receipt, payload, manifest)
+            st_cur = json.loads((data / 'setup-state.json').read_text('utf-8'))
+            self.assertEqual(st_cur['state'], 'existing_node_app_current')
+
 
 if __name__ == '__main__':
     unittest.main()

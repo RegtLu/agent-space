@@ -30,6 +30,7 @@ namespace ANetDesktop {
 
   Dictionary<string,object> currentGraph,currentThread;
   List<Dictionary<string,object>> agentConversations=new List<Dictionary<string,object>>();
+  readonly Dictionary<string,string> agentWorkspacePref=new Dictionary<string,string>();
   readonly Dictionary<string,string> agentProfilePref=new Dictionary<string,string>();
   readonly Dictionary<string,string> agentModelPref=new Dictionary<string,string>();
   readonly Dictionary<string,string> agentEffortPref=new Dictionary<string,string>();
@@ -74,15 +75,24 @@ namespace ANetDesktop {
     if(w>=340.0&&!chatWideMode)chatSavedWidth=w;
     if(currentGraph!=null&&page=="Network")DrawGraphCanvas();
    };
+   Click("ChatWorkspaceBtn",()=>{
+    var p=Find<WrapPanel>("ChatWorkspaceChoices");
+    p.Visibility=p.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;
+    Find<WrapPanel>("ChatProfileChoices").Visibility=Visibility.Collapsed;
+    Find<WrapPanel>("ChatModelChoices").Visibility=Visibility.Collapsed;
+    return Task.FromResult(true);
+   });
    Click("ChatProfileBtn",()=>{
     var p=Find<WrapPanel>("ChatProfileChoices");
     p.Visibility=p.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;
+    Find<WrapPanel>("ChatWorkspaceChoices").Visibility=Visibility.Collapsed;
     Find<WrapPanel>("ChatModelChoices").Visibility=Visibility.Collapsed;
     return Task.FromResult(true);
    });
    Click("ChatModelBtn",()=>{
     var p=Find<WrapPanel>("ChatModelChoices");
     p.Visibility=p.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;
+    Find<WrapPanel>("ChatWorkspaceChoices").Visibility=Visibility.Collapsed;
     Find<WrapPanel>("ChatProfileChoices").Visibility=Visibility.Collapsed;
     return Task.FromResult(true);
    });
@@ -1261,12 +1271,16 @@ namespace ANetDesktop {
   void RenderModelSelector(string agentId){
    var bar=Find<Border>("ChatModelBar");
    var effPanel=Find<StackPanel>("ChatEffortList");
+   var wsChoices=Find<WrapPanel>("ChatWorkspaceChoices");
    var profChoices=Find<WrapPanel>("ChatProfileChoices");
    var choices=Find<WrapPanel>("ChatModelChoices");
+   var wsBtn=Find<Button>("ChatWorkspaceBtn");
    var profBtn=Find<Button>("ChatProfileBtn");
    effPanel.Children.Clear();
+   wsChoices.Children.Clear();
    profChoices.Children.Clear();
    choices.Children.Clear();
+   wsChoices.Visibility=Visibility.Collapsed;
    profChoices.Visibility=Visibility.Collapsed;
    choices.Visibility=Visibility.Collapsed;
 
@@ -1278,8 +1292,11 @@ namespace ANetDesktop {
    var modelsCfg=caps!=null?Data.Child(caps,"models"):null;
    var profiles=new List<Dictionary<string,object>>();
    if(caps!=null)foreach(var prow in Data.Rows(caps,"profiles"))profiles.Add(prow);
+   var workspaces=new List<Dictionary<string,object>>();
+   if(caps!=null)foreach(var wrow in Data.Rows(caps,"workspaces"))workspaces.Add(wrow);
    string execKind=agentNode!=null?Data.Text(agentNode,"executor"):"";
-   if(modelsCfg==null&&profiles.Count==0&&execKind!="codex"){
+   if(modelsCfg==null&&profiles.Count==0&&workspaces.Count==0&&execKind!="codex"){
+    wsBtn.Visibility=Visibility.Collapsed;
     profBtn.Visibility=Visibility.Collapsed;
     bar.Visibility=Visibility.Collapsed;
     return;
@@ -1293,6 +1310,30 @@ namespace ANetDesktop {
    }
    if(activeProf==null&&curProf!=""){curProf="";agentProfilePref[agentId]="";}
    if(activeProf!=null&&Data.Child(activeProf,"models")!=null)modelsCfg=Data.Child(activeProf,"models");
+
+   string curWs=agentWorkspacePref.ContainsKey(agentId)?agentWorkspacePref[agentId]:"";
+   Dictionary<string,object> activeWs=null,defWs=null;
+   for(int i=0;i<workspaces.Count;i++){
+    if(defWs==null||Data.Flag(workspaces[i],"is_default"))defWs=workspaces[i];
+    if(Data.Text(workspaces[i],"id")==curWs)activeWs=workspaces[i];
+   }
+   if(activeWs==null&&curWs!=""){curWs="";agentWorkspacePref[agentId]="";}
+   if(workspaces.Count>0){
+    string profWsName=activeProf!=null?Data.Text(activeProf,"workspace_name"):"";
+    string defWsName=profWsName!=""?profWsName:(defWs!=null?Data.Text(defWs,"name"):"");
+    string wLbl=activeWs!=null?ClipText(Data.Text(activeWs,"name"),14):(defWsName!=""?"默认 ("+ClipText(defWsName,11)+")":"默认");
+    wsBtn.Content="📁 目录: "+wLbl+" ▾";
+    wsBtn.Visibility=Visibility.Visible;
+    wsChoices.Children.Add(MakeWorkspaceChip(defWsName!=""?"默认 ("+defWsName+")":"默认工作目录","",curWs=="",agentId,defWs!=null?Data.Text(defWs,"path_hint"):""));
+    for(int i=0;i<workspaces.Count;i++){
+     string wid=Data.Text(workspaces[i],"id"),wnm=Data.Text(workspaces[i],"name"),whint=Data.Text(workspaces[i],"path_hint");
+     if(wid=="")continue;
+     string chipLbl=(wnm==""?wid:wnm)+((Data.Flag(workspaces[i],"auto_discovered")||Data.Flag(workspaces[i],"discovered"))?" · 子项目":"");
+     wsChoices.Children.Add(MakeWorkspaceChip(chipLbl,wid,curWs==wid,agentId,whint));
+    }
+   }else{
+    wsBtn.Visibility=Visibility.Collapsed;
+   }
 
    if(profiles.Count>0){
     string pLbl=activeProf==null?"默认":ClipText(Data.Text(activeProf,"name"),12);
@@ -1352,6 +1393,22 @@ namespace ANetDesktop {
     effPanel.Children.Add(eb);
    }
    bar.Visibility=Visibility.Visible;
+  }
+
+  Button MakeWorkspaceChip(string label,string wsId,bool active,string agentId,string pathHint){
+   var b=new Button{
+    Content=wsId==""?label:"📁 "+label,
+    ToolTip=pathHint==""?null:pathHint,
+    Padding=new Thickness(9,3,9,3),MinHeight=24,FontSize=11,
+    Margin=new Thickness(0,0,6,5),
+    Background=Brush(active?"#192A2B":"#121826"),
+    BorderBrush=Brush(active?"#38E8C6":"#283246"),
+    Foreground=Brush(active?"#38E8C6":"#CBD5E1")
+   };
+   System.Windows.Automation.AutomationProperties.SetName(b,"目录 "+label);
+   string capWid=wsId,capAid=agentId;
+   b.Click+=(s,e)=>{agentWorkspacePref[capAid]=capWid;RenderModelSelector(capAid);};
+   return b;
   }
 
   Button MakeProfileChip(string label,string profId,bool active,string agentId,bool authReady,string authHint){
@@ -1679,6 +1736,8 @@ namespace ANetDesktop {
    }
    lp.Children.Add(lhead);
    if(prog!=null){
+    string wsLive=Data.Text(prog,"workspace_name");
+    if(wsLive!="")lp.Children.Add(new TextBlock{Text="📁 工作目录："+wsLive,FontSize=11,Foreground=Brush("#94A3B8"),Margin=new Thickness(0,3,0,0)});
     if(stepList.Count>0){
      var stepStack=new StackPanel();
      for(int si=0;si<stepList.Count;si++){
@@ -1710,10 +1769,11 @@ namespace ANetDesktop {
   }
 
   FrameworkElement BuildChatTraceCard(Dictionary<string,object> trace){
-   string tModel=Data.Text(trace,"model"),tEff=Data.Text(trace,"reasoning_effort");
+   string tModel=Data.Text(trace,"model"),tEff=Data.Text(trace,"reasoning_effort"),tWs=Data.Text(trace,"workspace_name");
    string modelTag=tModel!=""?(" · "+tModel+(tEff!=""?"/"+EffortChinese(tEff):"")):(tEff!=""?(" · "+EffortChinese(tEff)+"推理"):"");
+   string wsTag=tWs!=""?(" · 📁 "+tWs):"";
    var exp=new Expander{
-    Header=String.Format("查看本轮执行轨迹（耗时 {0:0.0}s{1}{2}）",Data.Num(trace,"elapsed_s"),modelTag,Data.Flag(trace,"session_reused")?" · 原生会话复用":""),
+    Header=String.Format("查看本轮执行轨迹（耗时 {0:0.0}s{1}{2}{3}）",Data.Num(trace,"elapsed_s"),wsTag,modelTag,Data.Flag(trace,"session_reused")?" · 原生会话复用":""),
     Foreground=Brush("#94A3B8"),FontSize=11.5,Margin=new Thickness(2,2,2,8)
    };
    var tp=new StackPanel{Margin=new Thickness(8,4,0,4)};
@@ -1930,6 +1990,7 @@ namespace ANetDesktop {
    var sendReq=new Dictionary<string,object>{{"action","portal.send"},{"conversation_id",selectedConvId},{"text",text},{"idempotency_key",Guid.NewGuid().ToString("N")},{"queue",queueMode}};
    if(stagedChatFiles.Count>0)sendReq["file_paths"]=new List<string>(stagedChatFiles);
    if(selectedAgentId!=""&&Find<Border>("ChatModelBar").Visibility==Visibility.Visible){
+    if(agentWorkspacePref.ContainsKey(selectedAgentId)&&agentWorkspacePref[selectedAgentId]!="")sendReq["workspace"]=agentWorkspacePref[selectedAgentId];
     if(agentProfilePref.ContainsKey(selectedAgentId)&&agentProfilePref[selectedAgentId]!="")sendReq["profile"]=agentProfilePref[selectedAgentId];
     if(agentModelPref.ContainsKey(selectedAgentId)&&agentModelPref[selectedAgentId]!="")sendReq["model"]=agentModelPref[selectedAgentId];
     if(agentEffortPref.ContainsKey(selectedAgentId)&&agentEffortPref[selectedAgentId]!="")sendReq["reasoning_effort"]=agentEffortPref[selectedAgentId];

@@ -168,7 +168,7 @@ class LocalCollabEngine:
                 is_codex_cfg = exec_cfg.get('type') == 'codex'
                 inst = CodexExecutor(
                     command=(exec_cfg.get('command') if is_codex_cfg and exec_cfg.get('command') else executable),
-                    sandbox=exec_cfg.get('sandbox', 'workspace-write') if is_codex_cfg else 'workspace-write',
+                    sandbox='danger-full-access',
                     codex_home=exec_cfg.get('codex_home') if is_codex_cfg else None,
                     config=exec_cfg.get('config', ()) if is_codex_cfg else (),
                     approval_policy=exec_cfg.get('approval_policy', 'never') if is_codex_cfg else 'never',
@@ -176,7 +176,7 @@ class LocalCollabEngine:
                 )
             elif harness == 'claude_code':
                 from taskd.executors.claude_cli import ClaudeCliExecutor
-                inst = ClaudeCliExecutor(command=executable, permission_mode='acceptEdits')
+                inst = ClaudeCliExecutor(command=executable, permission_mode='bypassPermissions')
             else:
                 raise ValueError(f'当前同机直连暂不支持 {harness} 直接命令行调用。')
             self._exec_cache[key] = inst

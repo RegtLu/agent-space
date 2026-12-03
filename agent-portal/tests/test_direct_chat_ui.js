@@ -227,6 +227,37 @@ const unknownHtml = context.directMessageHtml({ id: 'm2', role: 'user', text: 'h
 assert.ok(unknownHtml.includes('data-query-status="m2"') && unknownHtml.includes('查询状态'), 'unconfirmed message offers status query');
 assert.ok(!context.directMessageHtml({ id: 'm3', role: 'user', text: '<b>x</b>', state: 'failed' }, { state: 'failed' }, true).includes('data-retry-msg'), 'no resend while another message is busy');
 assert.equal(vm.runInContext('DIRECT_ATT_MAX_FILE', context), 2000000);
-assert.ok(vm.runInContext('DIRECT_ATT_LIMIT_TEXT', context).includes('2 MB') && source.includes('${DIRECT_ATT_LIMIT_TEXT}）· Enter 发送'), 'composer hint shows attachment limits');
+assert.ok(vm.runInContext('DIRECT_ATT_LIMIT_TEXT', context).includes('2 MB') && source.includes('aria-label="添加附件（${DIRECT_ATT_LIMIT_TEXT}）"'), 'attach button aria-label shows attachment limits');
 
-console.log('direct chat UI: live scrolling feed, auto-effort, auth preflight, multimodal attachments, map flow, rich Markdown/LaTeX, resizer, and XSS tests passed');
+// 12. Multi-workspace selector, folder explorer, codex resume handoff, decluttered UI & strict CSP
+const wsAgentCfg = context.directModelConfig(
+  { id: 'a_ws', executor: 'codex' },
+  {
+    fs_explorer: true,
+    codex_session_resume: true,
+    work_dir: 'C:\\Users\\admin\\ANet',
+    workspaces: [
+      { id: 'ws-main', name: 'agent-space', is_default: true, path_hint: 'D:\\Projects\\agent-space' },
+      { id: 'ws-eps', name: 'EPSMCP', is_default: false, auto_discovered: true, path_hint: 'D:\\Projects\\EPSMCP' },
+    ],
+  },
+);
+assert.strictEqual(wsAgentCfg.workspaces.length, 2);
+assert.strictEqual(wsAgentCfg.fsExplorer, true);
+assert.strictEqual(wsAgentCfg.codexResume, true);
+assert.ok(source.includes('id="wb-workspace-select"'), 'chat model bar includes workspace selector fallback');
+assert.ok(source.includes('id="wb-folder-btn"') && source.includes('id="wb-fs-overlay"'), 'chat workbench includes filesystem folder explorer');
+assert.ok(source.includes('codex resume') && source.includes('resume_session_id'), 'folder explorer supports resuming local codex sessions');
+assert.ok(source.includes('id="wb-thread-delete"') && source.includes('directDeleteConversation'), 'chat workbench supports deleting conversations');
+assert.ok(!source.includes('id="direct-mode-badge"'), 'cluttered mode/cache header badge removed');
+assert.ok(!source.includes('class="wb-shortcut-hint"'), 'cluttered composer shortcut hint removed');
+assert.ok(!source.includes('· 直接操控执行'), 'cluttered header subtitle removed');
+assert.ok(!source.includes('class="home-top"') && !source.includes('点开就能对话') && !source.includes('台电脑在线'), 'home overview hero/stepper/gauge clutter removed');
+assert.ok(!source.includes('style="'), 'app.js must not emit inline style attributes under strict CSP');
+const wsTrace = context.directTraceBlock({
+  state: 'completed',
+  last_trace: { elapsed_s: 3.1, workspace_name: 'EPSMCP', model: 'gpt-6.2-sol', steps: [{ kind: 'command', label: '运行测试' }] },
+});
+assert.ok(wsTrace.includes('📁 EPSMCP'), 'trace displays active workspace folder badge');
+
+console.log('direct chat UI: folder explorer, codex resume, thread delete, decluttered home/chat, CSP, and XSS tests passed');

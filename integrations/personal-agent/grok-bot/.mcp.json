@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "anet": {
+      "type": "http",
+      "url": "https://124.222.173.36:8888/mcp"
+    }
+  }
+}

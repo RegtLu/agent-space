@@ -19,8 +19,9 @@ namespace ANetDesktop {
   public Workbench(Window w,RuntimeConfig r,IClient c,bool test=false){window=w;runtime=r;client=c;testing=test;
    foreach(string key in new[]{"Account","Network","Agents","Workspace","Services"}){string target=key;pages[key]=Find<FrameworkElement>(key+"Page");Click("Nav"+key,()=>{Navigate(target);return Task.FromResult(true);});}
    Click("RefreshAll",RefreshAll);Click("OpenNetworkMap",()=>{Navigate("Network");return Task.FromResult(true);});Click("NextAgents",()=>{Navigate("Agents");return Task.FromResult(true);});Click("Login",Login);Click("Logout",()=>Confirm("退出账户后，这台电脑将断开 ANet 网络并停止接收协作任务，直到重新登录。\n\n确定要退出账户吗？","退出账户")?Run(new Dictionary<string,object>{{"action","account.logout"}},ApplyAccount,"正在退出账户…"):Task.FromResult(false));
-   Click("SaveWorkspace",()=>Run(new Dictionary<string,object>{{"action","config.workspace"},{"path",Find<TextBox>("WorkspacePath").Text.Trim()}},ApplyConfig,"正在保存工作目录…"));
-   Click("BrowseWorkspace",()=>{using(var dialog=new System.Windows.Forms.FolderBrowserDialog()){dialog.Description="选择智能体的默认工作目录";dialog.SelectedPath=Find<TextBox>("WorkspacePath").Text;if(dialog.ShowDialog()==System.Windows.Forms.DialogResult.OK)Find<TextBox>("WorkspacePath").Text=dialog.SelectedPath;}return Task.FromResult(true);});
+   Click("SaveWorkspace",()=>SaveWorkspaceEntry(true));
+   Click("AddWorkspace",()=>SaveWorkspaceEntry(false));
+   Click("BrowseWorkspace",()=>{using(var dialog=new System.Windows.Forms.FolderBrowserDialog()){dialog.Description="选择智能体的项目工作目录";dialog.SelectedPath=Find<TextBox>("WorkspacePath").Text;if(dialog.ShowDialog()==System.Windows.Forms.DialogResult.OK)Find<TextBox>("WorkspacePath").Text=dialog.SelectedPath;}return Task.FromResult(true);});
    Click("Doctor",()=>Run(new Dictionary<string,object>{{"action","config.doctor"}},ApplyDiagnostics,"正在检查连接与组件…"));
    Click("ServiceStart",()=>Service("start"));Click("ServiceStop",()=>Confirm("停止连接服务后，这台电脑会离开 ANet 网络，正在进行的协作任务也可能中断。\n\n确定要停止服务吗？","停止服务")?Service("stop"):Task.FromResult(false));
    Click("ReceiverEnable",EnableReceiver);Click("ReceiverRefresh",RefreshReceiver);
@@ -118,7 +119,7 @@ namespace ANetDesktop {
   static Brush Brush(string color){return (Brush)new BrushConverter().ConvertFromString(color);}
   public void Navigate(string name){page=name;bool net=name=="Network";Find<FrameworkElement>("SettingsScroll").Visibility=net?Visibility.Collapsed:Visibility.Visible;Find<FrameworkElement>("PageHeader").Visibility=net?Visibility.Collapsed:Visibility.Visible;Find<Grid>("MainArea").Margin=net?new Thickness(18,16,18,12):new Thickness(34,28,34,16);foreach(var p in pages)p.Value.Visibility=p.Key==name?Visibility.Visible:Visibility.Collapsed;foreach(string key in pages.Keys){var b=Find<Button>("Nav"+key);b.Background=Brush(key==name?"#201D29":"#00FFFFFF");b.Foreground=Brush(key==name?"#FF9154":"#A7B0C0");}
    string title=name=="Account"?"连接你的设备":name=="Network"?"连接图与智能体工作台":name=="Agents"?"连接智能体":name=="Workspace"?"工作目录":"服务与更新";
-   string subtitle=name=="Account"?"登录 ANet，完成这台电脑的网络连接。":name=="Network"?"点击在线智能体即可直接对话，让对端智能体直接帮你办事。":name=="Agents"?"接入后，回到你熟悉的软件里使用 ANet，或由门户/桌面端直接调用。":name=="Workspace"?"为这台电脑选择一个默认工作位置。":"查看连接状态，检查问题并保持版本更新。";
+   string subtitle=name=="Account"?"登录 ANet，完成这台电脑的网络连接。":name=="Network"?"点击在线智能体即可直接对话，让对端智能体直接帮你办事。":name=="Agents"?"接入后，回到你熟悉的软件里使用 ANet，或由门户/桌面端直接调用。":name=="Workspace"?"登记多个真实项目目录，对话时可随时切换，智能体将直接在目标目录中工作。":"查看连接状态，检查问题并保持版本更新。";
    Find<TextBlock>("PageTitle").Text=title;Find<TextBlock>("PageSubtitle").Text=subtitle;
    if(net)StartNetworkPage();else StopGraphTimer();
   }
@@ -205,7 +206,72 @@ namespace ANetDesktop {
   async Task<bool> Login(){string url=Find<TextBox>("PortalUrl").Text.Trim(),user=Find<TextBox>("Username").Text.Trim(),password=Find<PasswordBox>("Password").Password;Uri uri;if(!Uri.TryCreate(url,UriKind.Absolute,out uri)||uri.Scheme!="https"){Notice("请输入以 https:// 开头的门户地址。",true);return false;}if(user==""||password==""){Notice("请输入账户和密码。",true);return false;}var request=new Dictionary<string,object>{{"action","account.login"},{"url",url},{"portal",url},{"username",user},{"password",password}};Find<PasswordBox>("Password").Clear();bool ok=await Run(request,ApplyAccount,"正在登录并连接这台电脑…");if(ok&&accountConnected){await Run(new Dictionary<string,object>{{"action","config.status"}},ApplyConfig,"正在检查智能体与服务…");await RefreshReceiver();if(OnboardingNeeded()){Navigate("Account");Notice("登录成功。按照上方清单完成剩余几步，即可开始接收与发起协作。");}else if(!testing)Navigate("Network");}return ok;}
   async Task<bool> Service(string op){bool ok=await Run(new Dictionary<string,object>{{"action","config.service"},{"service_id","node"},{"operation",op}},ApplyConfig,op=="start"?"正在启动连接服务…":"正在停止连接服务…");if(ok)await RefreshAll();return ok;}
   void ApplyAccount(Dictionary<string,object>d){var a=Data.Child(d,"account");var c=Data.Child(d,"connection");string state=Data.Text(c,"state");bool ready=Data.Text(d,"state")=="ready"&&Data.Flag(c,"portal_paired")&&Data.Flag(c,"hub_connected");string url=Data.Text(a,"url"),user=Data.Text(a,"username");accountConnected=ready&&user!="";sessionUsername=accountConnected?user:"";if(url!="")portalBaseUrl=url;Find<TextBlock>("ConnectionState").Text=ready?"● 设备已连接":"○ 设备尚未连接";Find<TextBlock>("ConnectionState").Foreground=Brush(ready?"#38E8C6":"#FFB547");Find<TextBlock>("ConnectionDetail").Text=Data.Text(c,"detail");Find<TextBlock>("SidebarStatus").Text=ready?"设备在线":"等待连接";Find<TextBlock>("SidebarStatus").Foreground=Brush(ready?"#38E8C6":"#A7B0C0");if(url!="")Find<TextBox>("PortalUrl").Text=url;if(user!=""||Data.Text(a,"state")=="signed_out")Find<TextBox>("Username").Text=user;Find<TextBlock>("AccountSummary").Text=user==""?"使用门户账户登录即可连接设备。":"当前账户  "+user;Find<Button>("Logout").Visibility=user==""?Visibility.Collapsed:Visibility.Visible;Find<Button>("ManageInPortal").Visibility=user==""?Visibility.Collapsed:Visibility.Visible;Find<Button>("OpenNetworkMap").Visibility=accountConnected?Visibility.Visible:Visibility.Collapsed;if(!accountConnected)ResetNetworkState();UpdateReceiverBadge();UpdateOnboarding();}
+  Task<bool> SaveWorkspaceEntry(bool setDefault){
+   string p=Find<TextBox>("WorkspacePath").Text.Trim();
+   if(p==""){Notice("请先输入或选择项目文件夹路径。",true);return Task.FromResult(false);}
+   string nm=Find<TextBox>("WorkspaceNameInput").Text.Trim();
+   bool autoChild=Find<CheckBox>("WorkspaceAutoChildren").IsChecked==true;
+   var req=new Dictionary<string,object>{{"action","config.workspace"},{"operation","save"},{"path",p},{"set_default",setDefault},{"auto_children",autoChild}};
+   if(nm!="")req["name"]=nm;
+   return Run(req,d=>{ApplyConfig(d);if(!d.ContainsKey("ok")||Data.Flag(d,"ok")){Find<TextBox>("WorkspaceNameInput").Text="";Find<CheckBox>("WorkspaceAutoChildren").IsChecked=false;}},setDefault?"正在保存默认工作目录…":"正在添加项目工作目录…");
+  }
+  void RenderWorkspaceList(Dictionary<string,object>d){
+   var list=Find<StackPanel>("WorkspaceList");
+   list.Children.Clear();
+   var rows=new List<Dictionary<string,object>>();
+   int regCount=0;
+   foreach(var r in Data.Rows(d,"workspaces")){
+    rows.Add(r);
+    if(!Data.Flag(r,"auto_discovered")&&!Data.Flag(r,"discovered"))regCount++;
+   }
+   for(int i=0;i<rows.Count;i++)list.Children.Add(BuildWorkspaceRow(rows[i],regCount));
+   if(rows.Count==0)list.Children.Add(Text("尚未登记工作目录，请在下方选择或输入项目文件夹路径。",12,"#8B96AB"));
+  }
+  FrameworkElement BuildWorkspaceRow(Dictionary<string,object>row,int regCount){
+   string wid=Data.Text(row,"id"),wnm=Data.Text(row,"name"),wpath=Data.Text(row,"path");
+   bool isDef=Data.Flag(row,"is_default"),disc=Data.Flag(row,"auto_discovered")||Data.Flag(row,"discovered"),autoCh=Data.Flag(row,"auto_children");
+   bool exists=!row.ContainsKey("exists")||Data.Flag(row,"exists");
+   if(wnm=="")wnm=wpath!=""?Path.GetFileName(wpath.TrimEnd('\\','/')):wid;
+   if(wnm=="")wnm=wpath;
+   var g=new Grid();
+   g.ColumnDefinitions.Add(new ColumnDefinition());
+   g.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+   var left=new StackPanel{Margin=new Thickness(0,0,16,0)};
+   string tags=(isDef?"  ·  默认目录":"")+(disc?"  ·  子项目自动发现":(autoCh?"  ·  已开启子项目发现":""));
+   left.Children.Add(Text("📁 "+wnm+tags,14,"#E9EDF4"));
+   left.Children.Add(Text(wpath+(exists?"":"  ·  目录当前不存在"),11.5,exists?(isDef?"#38E8C6":"#94A3B8"):"#FFB547"));
+   g.Children.Add(left);
+   var act=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+   if(wpath!=""&&Directory.Exists(wpath)){
+    var openBtn=new Button{Content="打开",Style=(Style)window.FindResource("GhostPill"),MinWidth=56,Margin=new Thickness(0,0,6,0)};
+    string capPath=wpath;
+    openBtn.Click+=(s,e)=>{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(capPath){UseShellExecute=true});}catch{Notice("无法打开文件夹："+capPath,true);}};
+    act.Children.Add(openBtn);
+   }
+   if(!isDef){
+    var defBtn=new Button{Content="设为默认",Style=(Style)window.FindResource("GhostPill"),MinWidth=74,Margin=new Thickness(0,0,6,0)};
+    System.Windows.Automation.AutomationProperties.SetName(defBtn,wnm+" 设为默认工作目录");
+    string capId=wid,capPath=wpath,capName=wnm;bool capDisc=disc;
+    defBtn.Click+=async(s,e)=>{
+     var req=capDisc?new Dictionary<string,object>{{"action","config.workspace"},{"operation","save"},{"path",capPath},{"name",capName},{"set_default",true}}:new Dictionary<string,object>{{"action","config.workspace"},{"operation","set_default"},{"id",capId}};
+     await Run(req,ApplyConfig,"正在切换默认工作目录…");
+    };
+    act.Children.Add(defBtn);
+   }
+   if(!disc&&regCount>1){
+    var rmBtn=new Button{Content="移除",Style=(Style)window.FindResource("GhostPill"),MinWidth=58};
+    System.Windows.Automation.AutomationProperties.SetName(rmBtn,wnm+" 移除工作目录");
+    string capId=wid,capName=wnm;
+    rmBtn.Click+=async(s,e)=>{if(Confirm("确定要从工作目录列表中移除「"+capName+"」吗？\n\n磁盘上的原文件夹与代码不会被删除。","移除工作目录"))await Run(new Dictionary<string,object>{{"action","config.workspace"},{"operation","remove"},{"id",capId}},ApplyConfig,"正在移除工作目录…");};
+    act.Children.Add(rmBtn);
+   }
+   Grid.SetColumn(act,1);
+   g.Children.Add(act);
+   return new Border{Background=Brush("#0C101A"),BorderBrush=Brush(isDef?"#265850":"#242E40"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(11),Padding=new Thickness(14,10,14,10),Margin=new Thickness(0,0,0,8),Child=g};
+  }
   void ApplyConfig(Dictionary<string,object>d){object raw;if(d.TryGetValue("workspace",out raw)){string path=raw is string?(string)raw:Data.Text(Data.Map(raw),"path");if(path!="")Find<TextBox>("WorkspacePath").Text=path;workspaceChosen=path!="";}
+    if(d.ContainsKey("workspaces"))RenderWorkspaceList(d);
+    else if(d.ContainsKey("workspace")){string fp=Find<TextBox>("WorkspacePath").Text.Trim();if(fp!=""){var fb=Find<StackPanel>("WorkspaceList");fb.Children.Clear();fb.Children.Add(BuildWorkspaceRow(new Dictionary<string,object>{{"id","default"},{"name",Path.GetFileName(fp.TrimEnd('\\','/'))},{"path",fp},{"is_default",true},{"exists",Directory.Exists(fp)}},1));}}
     if(d.ContainsKey("agents")){var list=Find<StackPanel>("AgentList");list.Children.Clear();bool anyConfigured=false;foreach(var row in Data.Rows(d,"agents")){if(Data.Flag(row,"configured"))anyConfigured=true;list.Children.Add(AgentCard(row));}agentsConfigured=anyConfigured;}
    if(d.ContainsKey("services")){var list=Find<StackPanel>("ServiceList");list.Children.Clear();foreach(var row in Data.Rows(d,"services")){string state=Data.Text(row,"state"),name=Data.Text(row,"name");if(name=="")name=Data.Text(row,"id");var p=new StackPanel{Margin=new Thickness(0,0,0,16)};p.Children.Add(Text(name+"  ·  "+State(state),15,"#E9EDF4"));p.Children.Add(Text(Data.Text(row,"detail"),12,"#A7B0C0"));list.Children.Add(p);}}
     if(d.ContainsKey("checks"))ApplyDiagnostics(d);

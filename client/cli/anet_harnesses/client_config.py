@@ -598,30 +598,55 @@ class Client:
                         tool_count=proof['tool_count'], local_tool_count=local_tools,
                         detail_check=detail_msg)
 
-    def workspace(self, path=None):
-        if path is None:
-            value = self.settings().get('workspace')
+    def workspace_registry(self):
+        from .workspaces import WorkspaceRegistry
+        return WorkspaceRegistry({'anet_root': str(self.node), 'config_home': str(self.home)})
+
+    def workspace(self, path=None, *, operation=None, ws_id=None, name=None, auto_children=None, set_default=True):
+        reg = self.workspace_registry()
+        op = operation or ('save' if path is not None else 'list')
+        if op == 'list' and path is None:
+            items = reg.list_all(include_discovered=True)
+            default_it = next((it for it in items if it.get('is_default')), None)
+            value = (default_it or {}).get('path') or self.settings().get('workspace')
             if not value:
                 config = parse(read_bytes(self.node / 'taskd/config.json'))
                 value = config.get('work_dir') or str(self.home / 'ANet')
-            return envelope(workspace=value, detail='新任务使用此工作文件夹。')
-        folder = plain(Path(path).expanduser())
-        if not folder.is_dir():
-            raise Conflict('workspace_must_be_existing_folder')
-        if not os.access(folder, os.W_OK):
-            raise Conflict('workspace_not_writable')
+            return envelope(workspace=value, workspaces=items, detail='新任务默认使用此工作文件夹，也可在对话中按项目切换。')
         with self.locked():
+            if op in ('save', 'add'):
+                if not path:
+                    raise Conflict('workspace_must_be_existing_folder')
+                folder = plain(Path(path).expanduser())
+                saved = reg.save_workspace(
+                    folder,
+                    name=name,
+                    auto_children=auto_children,
+                    set_default=(set_default is not False),
+                )
+            elif op == 'set_default':
+                saved = reg.set_default(ws_id or path or '')
+            elif op == 'remove':
+                saved = reg.remove_workspace(ws_id or '')
+            else:
+                raise Conflict('unknown_configuration_action')
+            def_ws = reg.default_workspace()
             before = read_bytes(self.settings_path)
             value = parse(before)
-            value['workspace'] = str(folder)
+            value['workspace'] = def_ws['path']
+            # Only update taskd/config.json if selftest.json has not sealed a config fingerprint yet;
+            # live taskd dynamically resolves workspaces from client/workspaces.json without restart.
             taskd_path = self.node / 'taskd/config.json'
+            selftest_path = self.node / 'taskd/selftest.json'
             taskd_before = read_bytes(taskd_path)
-            if taskd_before is not None:
+            if taskd_before is not None and not selftest_path.exists():
                 taskd = parse(taskd_before)
-                taskd['work_dir'] = str(folder)
+                taskd['work_dir'] = def_ws['path']
                 self.commit(taskd_path, taskd_before, (json.dumps(taskd, ensure_ascii=False, indent=2) + '\n').encode())
             self.commit(self.settings_path, before, (json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
-        return self.workspace()
+        res = self.workspace()
+        res['saved_workspace'] = saved
+        return res
 
     def run_native(self, args, timeout=20):
         env = dict(os.environ, ANET_DATA_DIR=str(self.node))
@@ -751,7 +776,14 @@ def execute(request, context):
         if action == 'verify':
             return client.verify(request.get('harness'))
         if action == 'workspace':
-            return client.workspace(request.get('path'))
+            return client.workspace(
+                request.get('path'),
+                operation=request.get('operation'),
+                ws_id=request.get('id'),
+                name=request.get('name'),
+                auto_children=request.get('auto_children'),
+                set_default=request.get('set_default', True),
+            )
         if action == 'service':
             return client.service(request.get('operation', 'status'), request.get('service_id', 'node'))
         if action in ('status', 'doctor'):
@@ -778,6 +810,10 @@ FRIENDLY = {
     'anet_not_installed': '请先安装或修复 ANet 客户端。',
     'workspace_must_be_existing_folder': '请选择一个已存在的文件夹。',
     'workspace_not_writable': '当前账户无法写入此文件夹，请选择其他位置。',
+    'workspace_inside_data_dir': '工作目录不能选在 ANet 内部数据目录中，请选择具体的项目文件夹。',
+    'workspace_not_found': '未找到对应的工作目录记录。',
+    'workspace_cannot_remove_last': '请至少保留一个默认工作目录。',
+    'workspace_limit_reached': '已登记的工作目录数量已达上限（24 个），请先移除不再使用的目录。',
     'service_busy_finish_tasks_first': '有任务正在运行，完成后再停止服务。',
     'service_state_unknown': '暂时无法确认服务是否空闲，请稍后重新检查。',
     'deepseek_yaml_support_not_installed': 'DeepSeek 配置组件缺失，请修复 ANet 安装。',
