@@ -207,7 +207,7 @@ class LocalCollabAndProfilesTest(unittest.TestCase):
                     lines = [json.loads(x) for x in out_buf.getvalue().decode('utf-8').strip().splitlines()]
                     self.assertEqual(len(lines), 6)
                     tools = lines[1]['result']['tools']
-                    self.assertEqual({t['name'] for t in tools}, {'local_agents', 'local_call', 'local_board_write', 'local_board_read'})
+                    self.assertEqual({t['name'] for t in tools}, {'portal_agents', 'local_agents', 'local_call', 'local_board_write', 'local_board_read'})
 
                     read_res = json.loads(lines[3]['result']['content'][0]['text'])
                     self.assertEqual(read_res['entry']['content'], 'POST /orders -> 201')
