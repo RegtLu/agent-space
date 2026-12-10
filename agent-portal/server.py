@@ -752,8 +752,20 @@ def chat_runtime():
 class Handler(BaseHTTPRequestHandler):
     server_version='AgentPortal/1'
     def log_message(self, fmt, *args): pass  # no credentials/tokens in access logs
+    @contextlib.contextmanager
+    def request_transaction(self):
+        with LOCK, db() as connection:
+            self._response_transaction = connection
+            try:
+                yield connection
+            finally:
+                self._response_transaction = None
+
     def respond(self, obj, code=200, ctype='application/json; charset=utf-8', cookie=None):
         b=(json.dumps(obj,ensure_ascii=False) if ctype.startswith('application/json') else obj).encode() if not isinstance(obj,bytes) else obj
+        connection = getattr(self, '_response_transaction', None)
+        if connection is not None and connection.in_transaction:
+            connection.commit()
         self.send_response(code);self.send_header('Content-Type',ctype);self.send_header('Content-Length',str(len(b)))
         self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Referrer-Policy','no-referrer')
         policy="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -869,7 +881,7 @@ class Handler(BaseHTTPRequestHandler):
             else:d={}
             if path.startswith('/api/workbuddy/') or path=='/api/node/workbuddy/token' or re.fullmatch(r'/api/connections/[a-f0-9]{24}/workbuddy(?:/(authorize|revoke))?',path):
                 return self.workbuddy_route(path,method,d)
-            with LOCK,db() as c:
+            with self.request_transaction() as c:
                 if path=='/api/auth/login' and method=='POST':
                     self.rate('auth',30)
                     u=one(c,'SELECT * FROM users WHERE username=? AND enabled=1',(str(d.get('username',''))[:80],))
